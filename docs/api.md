@@ -1,0 +1,295 @@
+# Acheron API reference (v0.1.0)
+
+For panel integration (e.g. a Vercel panel). Two transports, same commands:
+
+1. **CLI JSON**: `acheron api <cmd> [args] [--flags]` prints exactly one JSON
+   object on stdout. Errors: `{"ok":false,"error":"...","code":"..."}` and
+   exit code 1.
+2. **HTTP**: `acheron serve [--port N]` (default from state `engine_port`,
+   installer default 12080).
+   - `GET /health` → `{"ok":true,...}` (no auth)
+   - `POST /api` with `Authorization: Bearer <api_token>` and JSON body
+     `{"cmd":"users list", ...}` — `cmd` is the same command string as the
+     CLI; remaining fields are the payload (equivalent to `--json`).
+   - `GET /sub/<token>` → subscription body for that user's sub token
+     (format from sub-settings; `?format=base64|plain|singbox|clash`).
+
+The API token is generated and stored in state on first `serve` and printed
+at startup. The HTTP server is plain HTTP/1.1 (Rust std only, no TLS): bind
+loopback and put it behind `ssh -L`, a cloudflared tunnel, or a reverse
+proxy. Never expose it raw — the bearer token is the only auth.
+
+Human CLI (`acheron <cmd>`) mirrors the same commands with readable output;
+panels should use `acheron api …` or HTTP.
+
+## Conventions
+
+- Ids: every user/inbound/outbound/group/DNS tunnel has `id` (slug) and
+  `name`. Lookups accept id **or** name.
+- Payloads: flags (`--name alice --port 25338`) or `--json '{...}'` /
+  `--stdin` with a partial JSON object. Edit commands merge the payload into
+  the existing record; omitted fields are unchanged.
+- Secrets are masked in list/get views (`has_password`, `has_token`,
+  `profile_names`, `cert_fingerprint`, `cert_pinned`, …). Pass `--secrets`
+  (CLI) / `"secrets":true` (HTTP) only when the panel truly needs raw values.
+- After every mutation the server validates state (port conflicts incl.
+  engine port, duplicate names per collection, group members exist, strategy
+  valid), saves `state.json`, regenerates `etc/sing-box.json`, runs
+  `sing-box check` when the binary is present, and includes a sync report:
+  `"sync":{"ok":true,"config_verified":true,"error":""}`.
+  `config_verified:false` means the binary was missing/unrunnable — it is
+  never faked.
+- Emoji in names/remarks round-trip verbatim (percent-encoded in links).
+
+## Commands
+
+### Status / core
+
+| Command | Notes |
+|---|---|
+| `status` / `health` / `version` | version, counts, service states, helper presence |
+| `sync` | regenerate + verify sing-box config, returns sync report |
+| `logs [service] [--lines N]` | tail `logs/<service>.log` (default panel-api/singbox) |
+| `services [status]` | singbox, panel-api, cloudflared, dns, helpers |
+| `services start\|stop\|restart <name>` | `singbox\|panel-api\|cloudflared\|dns:<id>\|helper:<outbound-id>` |
+| `services nuclear-stop` | stop cloudflared, DNS, helpers, sing-box (panel API stays up) |
+| `services nuclear-start` | start sing-box, enabled helpers, enabled DNS, cloudflared if enabled |
+| `update [--check]` | detached self-update / version check (see below) |
+| `backup [--secrets]` | full state JSON (secrets masked unless `--secrets`) |
+| `restore` (`--stdin`/`--json`) | replace state from backup JSON, then validate+sync |
+
+### Users
+
+`users list|get <id>|add|edit <id>|remove <id>`
+
+Fields: `name`, `uuid` (generated if omitted), `enabled`, `expiry_unix`
+(0 = never), `traffic_limit_bytes` (0 = unlimited), `used_bytes`,
+`sub_enabled`, `sub_token` (generated), `outbound_group` (group id/name,
+`""` = inherit from inbound).
+
+```sh
+acheron api users add --json '{"name":"alice","traffic_limit_bytes":10737418240}'
+acheron api users edit alice --json '{"enabled":false}'
+```
+
+### Inbounds
+
+`inbounds list|create|edit <id>|remove <id>|enable <id>|disable <id>`
+
+Fields: `name`, `protocol`, `port`, `enabled`, `sni`, `path`,
+`service_name`, `host`, `outbound_group`, `extra` (protocol-specific JSON).
+
+Protocols: `vless-reality`, `vless-ws`, `vless-grpc`, `vmess-ws`,
+`vmess-tcp`, `trojan`, `shadowsocks`, `anytls`, `hysteria2`, `tuic`.
+
+- Reality keys are generated with `sing-box generate reality-keypair` when
+  the binary is present and stored in `extra`
+  (`reality_private`/`reality_public`/`short_id`); without the binary sync
+  reports the error instead of inventing keys.
+- TLS inbounds (ws/grpc/trojan/anytls/hy2/tuic/vmess-ws) use
+  `cert_pem`/`cert_key_pem`; if absent a self-signed cert is generated via
+  the `openssl` CLI (sync error naming it if openssl is missing).
+  `cert_fingerprint` is the SHA-256 of the DER cert; links carry
+  `pinSHA256` and no `allowInsecure` (AnyTLS/Hysteria2/TUIC links may still
+  need client-side insecure flags where no pin parameter exists — sing-box /
+  Clash subscription entries are pinned).
+
+### Outbounds
+
+`outbounds list|get <id>|create|edit <id>|remove <id>|test <id>|activate <id>|sleep <id>|wake <id>|export [id]|import`
+
+Fields: `name`, `kind`, `enabled`, `host`, `port`, `username`, `password`,
+`uuid`, `flow`, `security` (`tls`/`reality`/""), `sni`, `fingerprint`,
+`public_key`, `short_id`, `transport` (`tcp`/`ws`/`grpc`), `path`,
+`service_name`, `ws_host`, `region`, `profiles:[{name,wg_config}]`,
+`wg_config`, `ovpn_config`, `extra`.
+
+Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
+`tor`, `psiphon`, `warp`.
+
+- `wireguard`/`warp`: multi-profile; profiles run under a urltest group
+  (`out-<id>`), `interrupt_exist_connections=false` — a live connection
+  keeps its profile/exit IP, the next connection re-picks fastest.
+  Adding profiles appends; it never overrides existing ones.
+- Helper kinds route through a local SOCKS port, deterministic by outbound
+  index: tor `9050`, psiphon `19081`, awg `19100+idx`, openvpn `19200+idx`,
+  xray `19300+idx` (`extra.socks_port` overrides awg/openvpn/xray).
+- `xray`: `extra.protocol` = `vless|vmess|trojan|shadowsocks|socks|http`
+  (default vless); a local xray process exposes SOCKS for sing-box.
+- `awg`: `wg_config` (or first profile) is written for wireproxy-awg with a
+  `[Socks5]` section appended if missing. AmneziaWG parameters in the config
+  are preserved verbatim.
+- `openvpn`: see limitations — needs TUN/root in practice.
+- `psiphon`: `region` → `EgressRegion`;
+  `extra.propagation_channel_id` / `extra.sponsor_id` passed through.
+- `activate <id>`: makes the outbound the default (sets the default group's
+  `selected`).
+- `sleep`/`wake`: stop/start the helper process (no-op note for non-helper
+  kinds). Tor idle-sleeps after 30 min, psiphon after 10 min (check runs in
+  `serve`/periodic calls; `last_used` is touched on start and test).
+- `test <id>`: `{ok, exit_ip, latency_ms, error, profiles[]}`. Direct /
+  socks / http / helper kinds probe `https://api.ipify.org` through the
+  proxy with curl; a stopped helper is an explicit error, not a silent
+  direct probe. WireGuard/WARP probe sing-box clash_api delay
+  (`127.0.0.1:19090`), per-profile when tags exist; exit IP is not reported
+  for WG.
+- `export`/`import`: outbound JSON (secrets only with `--secrets` on export;
+  import accepts one object or an array, appends with fresh ids on clash).
+
+### Groups
+
+`groups list|create|edit <id>|remove <id>`
+
+Fields: `name`, `strategy` (`urltest|selector|fallback`), `members`
+(outbound ids), `selected` (selector choice).
+Routing: user group → inbound group → default group/direct.
+Fail-closed: a group with no enabled members routes to a block outbound.
+sing-box has no true fallback; `fallback` is implemented as urltest with a
+short interval (documented behaviour, not silent).
+
+### Subscriptions
+
+| Command | Notes |
+|---|---|
+| `sub fetch <user> [--format base64\|plain\|singbox\|clash]` | links for every enabled inbound |
+| `sub check <token-or-uuid>` | `{ok, user, enabled, expiry, used/limit, …}` |
+| `sub-settings get\|set` | `host`, `port`, `sni`, `fingerprint`, `flow`, `remark_template`, `format` |
+
+Remark template placeholders: `{user}`, `{outbound}`, `{inbound}`; empty
+template falls back to the inbound name. When cloudflared is running with a
+hostname, WS inbounds gain an extra `· CF` variant link (host:443 via the
+Cloudflare edge). HTTP: `GET /sub/<token>`.
+
+### DNS tunnels
+
+`dns list|create|edit <id>|remove <id>|start <id>|stop <id>|status [id]`
+
+Fields: `name`, `kind` (`dnstt|slipstream|vaydns`), `domain`,
+`listen_port`, `upstream_port`, `enabled`.
+
+Server commands (helper binary from `$ACH_HOME/bin` or PATH; see helper
+download notes):
+
+- dnstt: `dnstt-server -udp :<listen_port> -privkey-file etc/dns/<id>/server.key <domain> 127.0.0.1:<upstream_port>`
+  Keypair auto-generated once (`-gen-key`); the public key (hex) is returned
+  in `dns status` as `public_key` — clients need it.
+- slipstream: `slipstream-server --dns-listen-port <listen_port> --domain <domain> --target-address 127.0.0.1:<upstream_port>`
+- vaydns: `vaydns-server -domain <domain> -listen :<listen_port> -upstream 127.0.0.1:<upstream_port>`
+
+`upstream_port` is a local TCP service the tunnel stream connects to —
+typically a sing-box inbound port (e.g. a VLESS-WS/TCP inbound bound to
+loopback). The DNS side carries the stream; the inbound protocol runs inside
+it.
+
+#### NS delegation (required)
+
+You need a domain you control, e.g. `example.com`, and a host record for the
+server. Delegate a subdomain to the tunnel server:
+
+```
+; A record for the server itself (its public IP)
+ns1.example.com.        A     203.0.113.10
+; delegate the tunnel subdomain to that nameserver
+t.example.com.          NS    ns1.example.com.
+```
+
+Then create the tunnel with `domain = t.example.com` and
+`listen_port = 53` (or forward public UDP/53 to `listen_port` — in a
+sandbox without root/53, use whatever UDP port is exposed and point the
+forwarder/NAT at it; if the sandbox exposes no UDP, DNS tunnels cannot work
+there). Clients query `*.t.example.com`; resolvers recurse to your server.
+Keep TTLs low while testing. Verify from outside:
+
+```sh
+dig @ns1.example.com test.t.example.com TXT   # should reach the tunnel server
+acheron api dns status <id>                  # running, pid, public_key (dnstt)
+tail -f ~/.acheron/logs/dns-<id>.log
+```
+
+### Cloudflared
+
+`cloudflared status|set|enable|disable|restart`
+
+State: `enabled`, `mode` (`quick|token`), `token`, `hostname`,
+`target_port` (local WS inbound port for quick mode).
+
+- **quick**: `cloudflared tunnel --url http://127.0.0.1:<target_port>`;
+  the `https://*.trycloudflare.com` URL is parsed from the log and returned
+  as `url`/`hostname` in status. Hostname changes every restart.
+- **token**: named tunnel from the Cloudflare dashboard;
+  `cloudflared tunnel run` with the token passed via `TUNNEL_TOKEN` env
+  (not argv). Set `hostname` to the tunnel's public hostname so sub CF
+  variants use it.
+- Status: `{enabled, mode, running, pid, hostname, url, target_port,
+  has_token, helper_present}`. CF sub variants appear only while the tunnel
+  is actually running with a known hostname.
+
+### Helpers
+
+`status` includes helper presence. Downloads are version-pinned
+(sing-box 1.11.15, xray 25.3.6, cloudflared 2025.5.0) from upstream GitHub
+releases via curl. SHA-256 is verified when configured
+(`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf` with
+`name=<hex>` lines); `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads.
+
+No pinned URL (install on PATH / into `$ACH_HOME/bin`, or set
+`ACH_HELPER_URL_<NAME>`): `wireproxy-awg`, `openvpn`, `tor`, `psiphon`,
+`dnstt-server`, `slipstream-server`, `vaydns`. Errors name the missing
+binary, the expected path, and the env var — never a fake success.
+
+### Update
+
+- `update --check`: compares `CARGO_PKG_VERSION` with `ACH_LATEST_VERSION`
+  or the body of `ACH_VERSION_URL`. Without either it returns `ok:false`
+  with the reason.
+- `update`: detached re-run of the installer with saved env
+  (`etc/update.env`: `ACH_HOME/ACH_PORT/ACH_HOST/ACH_SANDBOX`), logging to
+  `logs/update.log`. Needs `ACH_INSTALL_URL` (install.sh URL) or
+  `ACH_RELEASE_URL` (+ local `~/.acheron/install.sh`). State is preserved;
+  the panel API is restarted by the installer.
+
+## HTTP examples (Vercel panel)
+
+```js
+const r = await fetch(`${ACHERON_URL}/api`, {
+  method: "POST",
+  headers: {
+    "Authorization": `Bearer ${process.env.ACHERON_TOKEN}`,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({ cmd: "users add", name: "alice" }),
+});
+const j = await r.json(); // {ok:true, user:{...}, sync:{...}}
+```
+
+Keep `ACHERON_URL` behind a tunnel/reverse proxy with TLS; the token must
+stay server-side (never ship it to the browser).
+
+## Sandbox notes
+
+- No root/systemd: pidfiles in `run/`, logs in `logs/`, detached processes.
+  After a sandbox reboot: re-run `install.sh` (state preserved) or start
+  `acheron serve` + `acheron api services nuclear-start`.
+- Bind the panel API to loopback; reach it via `ssh -L` or cloudflared.
+- Fixed local ports: clash_api `127.0.0.1:19090`, tor 9050, psiphon 19081,
+  awg 19100+idx, openvpn 19200+idx, xray 19300+idx. Validation rejects
+  inbound/DNS/engine port conflicts.
+- DNS tunnels need inbound UDP; OpenVPN needs TUN/root in practice; tor and
+  psiphon are the RAM-heavy helpers (hence idle sleep).
+
+## Honest stubs / limitations
+
+- Checksums for pinned helpers are verified-if-configured, not shipped
+  (we do not invent upstream hashes). `ACH_REQUIRE_CHECKSUM=1` enforces.
+- wireproxy-awg/openvpn/tor/psiphon/dnstt/slipstream/vaydns: no pinned
+  download URL (see Helpers). Lifecycle/config generation is real once the
+  binary exists.
+- OpenVPN outbound will usually fail in a no-root sandbox (TUN); the start
+  error includes the log tail. `extra.openvpn_args` supported.
+- Psiphon may need valid `extra.propagation_channel_id`/`sponsor_id`.
+- Idle sleep is a periodic check, not traffic-triggered wake; wake is
+  explicit (`outbounds wake` / nuclear-start).
+- WG test reports clash delay, not exit IP.
+- slipstream/vaydns key material: server defaults; only dnstt key
+  generation is implemented.
+- HTTP API has no TLS (std-only) — tunnel/proxy it.

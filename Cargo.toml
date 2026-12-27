@@ -1,0 +1,17 @@
+[package]
+name = "acheron"
+version = "0.1.0"
+edition = "2021"
+description = "Acheron v0.1.0 — CLI/API-only server panel (sing-box core, sandbox/no-root, multi-outbound groups, DNS tunnels)."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+debug = 0

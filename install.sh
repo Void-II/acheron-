@@ -1,0 +1,226 @@
+#!/bin/sh
+# Acheron installer — no root, no systemd.
+#
+#   curl -fsSL <install.sh URL> | sh
+#   ACH_PORT=12080 ACH_HOST=127.0.0.1 ACH_SANDBOX=1 sh install.sh
+#
+# Environment:
+#   ACH_HOME        state dir (default ~/.acheron) — preserved across updates
+#   ACH_PORT        panel API port (default 12080)
+#   ACH_HOST        panel API bind host (default 127.0.0.1; keep loopback in
+#                   sandboxes and reach it via SSH -L or a tunnel)
+#   ACH_SANDBOX     1 = sandbox mode (recorded in etc/install.env; loopback
+#                   defaults, no privileged ports expected)
+#   ACH_SRC         source checkout dir to build from (default: script dir /
+#                   current dir if it contains Cargo.toml)
+#   ACH_RELEASE_URL release asset URL (raw binary, .tar.gz or .zip containing
+#                   `acheron`) used when cargo/source is unavailable
+#   ACH_RELEASE_SHA256  optional sha256 of the release asset; verified if set
+#   ACH_NO_START    1 = install only, do not (re)start the panel API
+#
+# Install order: build from source if cargo + source are present, else fetch
+# ACH_RELEASE_URL, else fail with instructions. State (state.json, certs,
+# helper binaries, logs) is never overwritten.
+
+set -eu
+
+ACH_HOME="${ACH_HOME:-$HOME/.acheron}"
+ACH_PORT="${ACH_PORT:-12080}"
+ACH_HOST="${ACH_HOST:-127.0.0.1}"
+ACH_SANDBOX="${ACH_SANDBOX:-0}"
+ACH_NO_START="${ACH_NO_START:-0}"
+BIN_DIR="$ACH_HOME/bin"
+BIN="$BIN_DIR/acheron"
+
+log() { printf '%s\n' "acheron-install: $*"; }
+die() { printf '%s\n' "acheron-install: ERROR: $*" >&2; exit 1; }
+
+case "$ACH_PORT" in
+  ''|*[!0-9]*) die "ACH_PORT must be a number, got '$ACH_PORT'" ;;
+esac
+if [ "$ACH_PORT" -lt 1 ] || [ "$ACH_PORT" -gt 65535 ]; then
+  die "ACH_PORT out of range: $ACH_PORT"
+fi
+if [ "$ACH_PORT" -lt 1024 ] && [ "$(id -u 2>/dev/null || echo 1000)" != "0" ]; then
+  log "warning: port $ACH_PORT is privileged and you are not root; bind will likely fail"
+fi
+
+mkdir -p "$BIN_DIR" "$ACH_HOME/etc/certs" "$ACH_HOME/logs" "$ACH_HOME/run"
+
+# Preserve existing state: only create services.conf if absent.
+if [ ! -f "$ACH_HOME/services.conf" ]; then
+  cat > "$ACH_HOME/services.conf" <<EOF
+# Acheron services (managed by acheron; edit with care)
+ACH_HOME=$ACH_HOME
+ACH_PORT=$ACH_PORT
+ACH_HOST=$ACH_HOST
+ACH_SANDBOX=$ACH_SANDBOX
+EOF
+fi
+cat > "$ACH_HOME/etc/install.env" <<EOF
+ACH_HOME=$ACH_HOME
+ACH_PORT=$ACH_PORT
+ACH_HOST=$ACH_HOST
+ACH_SANDBOX=$ACH_SANDBOX
+EOF
+# Keep a copy of the installer for self-update (services.rs) when run from a file.
+case "$0" in
+  */install.sh|install.sh)
+    if [ -f "$0" ]; then cp "$0" "$ACH_HOME/install.sh" 2>/dev/null || true; fi
+    ;;
+esac
+
+TMP_BIN="$BIN_DIR/.acheron.new.$$"
+cleanup() { rm -f "$TMP_BIN"; }
+trap cleanup EXIT INT TERM
+
+find_source() {
+  if [ -n "${ACH_SRC:-}" ] && [ -f "$ACH_SRC/Cargo.toml" ]; then
+    printf '%s' "$ACH_SRC"; return 0
+  fi
+  case "$0" in
+    */*)
+      d=$(dirname "$0")
+      if [ -f "$d/Cargo.toml" ]; then printf '%s' "$d"; return 0; fi
+      ;;
+  esac
+  if [ -f "./Cargo.toml" ] && grep -q 'name = "acheron"' ./Cargo.toml 2>/dev/null; then
+    printf '%s' "."; return 0
+  fi
+  return 1
+}
+
+built=0
+SRC_DIR=$(find_source || true)
+if [ -n "$SRC_DIR" ] && command -v cargo >/dev/null 2>&1; then
+  log "building from source in $SRC_DIR (cargo)"
+  ( cd "$SRC_DIR" && cargo build --release ) || die "cargo build failed in $SRC_DIR"
+  if [ -f "$SRC_DIR/target/release/acheron" ]; then
+    cp "$SRC_DIR/target/release/acheron" "$TMP_BIN"
+    built=1
+  else
+    die "cargo build finished but $SRC_DIR/target/release/acheron is missing"
+  fi
+elif [ -n "${ACH_RELEASE_URL:-}" ]; then
+  command -v curl >/dev/null 2>&1 || die "curl is required to download ACH_RELEASE_URL"
+  log "downloading release asset: $ACH_RELEASE_URL"
+  DL="$BIN_DIR/.acheron.download.$$"
+  curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$DL" "$ACH_RELEASE_URL" \
+    || { rm -f "$DL"; die "download failed: $ACH_RELEASE_URL"; }
+  if [ -n "${ACH_RELEASE_SHA256:-}" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      GOT=$(sha256sum "$DL" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+      GOT=$(shasum -a 256 "$DL" | awk '{print $1}')
+    else
+      rm -f "$DL"; die "ACH_RELEASE_SHA256 set but no sha256sum/shasum available to verify"
+    fi
+    if [ "$GOT" != "$ACH_RELEASE_SHA256" ]; then
+      rm -f "$DL"
+      die "sha256 mismatch: expected $ACH_RELEASE_SHA256, got $GOT — refusing to install"
+    fi
+    log "sha256 verified"
+  else
+    log "warning: ACH_RELEASE_SHA256 not set; release asset is NOT checksum-verified"
+  fi
+  case "$ACH_RELEASE_URL" in
+    *.tar.gz|*.tgz)
+      STAGE="$BIN_DIR/.acheron-extract.$$"
+      mkdir -p "$STAGE"
+      tar -xzf "$DL" -C "$STAGE" || { rm -rf "$STAGE" "$DL"; die "tar extraction failed"; }
+      FOUND=$(find "$STAGE" -type f -name acheron | head -n 1)
+      [ -n "$FOUND" ] || { rm -rf "$STAGE" "$DL"; die "release tarball contains no 'acheron' binary"; }
+      cp "$FOUND" "$TMP_BIN"
+      rm -rf "$STAGE" "$DL"
+      ;;
+    *.zip)
+      command -v unzip >/dev/null 2>&1 || { rm -f "$DL"; die "unzip is required for .zip release assets"; }
+      STAGE="$BIN_DIR/.acheron-extract.$$"
+      mkdir -p "$STAGE"
+      unzip -o -q "$DL" -d "$STAGE" || { rm -rf "$STAGE" "$DL"; die "unzip extraction failed"; }
+      FOUND=$(find "$STAGE" -type f -name acheron | head -n 1)
+      [ -n "$FOUND" ] || { rm -rf "$STAGE" "$DL"; die "release zip contains no 'acheron' binary"; }
+      cp "$FOUND" "$TMP_BIN"
+      rm -rf "$STAGE" "$DL"
+      ;;
+    *)
+      cp "$DL" "$TMP_BIN"
+      rm -f "$DL"
+      ;;
+  esac
+  built=1
+else
+  if [ -n "$SRC_DIR" ]; then
+    die "source found in $SRC_DIR but cargo is not installed. Install Rust (https://rustup.rs) or set ACH_RELEASE_URL to a release asset."
+  fi
+  die "nothing to install from: no source checkout with cargo, and ACH_RELEASE_URL is not set. Clone the source and run install.sh from it, or set ACH_RELEASE_URL=<asset URL>."
+fi
+
+[ "$built" = "1" ] || die "internal error: no binary produced"
+chmod +x "$TMP_BIN"
+"$TMP_BIN" version >/dev/null 2>&1 || log "warning: new binary did not answer 'version' (continuing; check logs after start)"
+
+# Stop the old panel API (pidfile only — never pkill by name) before swapping.
+PIDFILE="$ACH_HOME/run/panel-api.pid"
+if [ -f "$PIDFILE" ]; then
+  OLD_PID=$(cat "$PIDFILE" 2>/dev/null || true)
+  case "$OLD_PID" in
+    ''|*[!0-9]*) : ;;
+    *)
+      if kill -0 "$OLD_PID" 2>/dev/null; then
+        log "stopping old panel-api (pid $OLD_PID)"
+        kill "$OLD_PID" 2>/dev/null || true
+        i=0
+        while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 50 ]; do
+          sleep 0.1 2>/dev/null || sleep 1
+          i=$((i + 1))
+        done
+        kill -9 "$OLD_PID" 2>/dev/null || true
+      fi
+      ;;
+  esac
+  rm -f "$PIDFILE"
+fi
+
+mv "$TMP_BIN" "$BIN"
+trap - EXIT INT TERM
+log "installed $BIN"
+"$BIN" version 2>/dev/null || true
+
+if [ "$ACH_NO_START" = "1" ]; then
+  log "ACH_NO_START=1: not starting. Start with: ACH_HOME=$ACH_HOME $BIN serve --port $ACH_PORT"
+  exit 0
+fi
+
+log "starting panel API on $ACH_HOST:$ACH_PORT (state: $ACH_HOME)"
+ACH_HOME="$ACH_HOME" ACH_PORT="$ACH_PORT" ACH_HOST="$ACH_HOST" ACH_SANDBOX="$ACH_SANDBOX" \
+  nohup "$BIN" serve --port "$ACH_PORT" >> "$ACH_HOME/logs/panel-api.log" 2>&1 &
+NEW_PID=$!
+printf '%s\n' "$NEW_PID" > "$PIDFILE"
+
+# Health check (best effort; report honestly either way).
+ok=0
+i=0
+while [ "$i" -lt 30 ]; do
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    break
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:$ACH_PORT/health" >/dev/null 2>&1; then
+      ok=1; break
+    fi
+  else
+    ok=1; break
+  fi
+  sleep 0.3 2>/dev/null || sleep 1
+  i=$((i + 1))
+done
+
+if [ "$ok" = "1" ] && kill -0 "$NEW_PID" 2>/dev/null; then
+  log "panel API running (pid $NEW_PID) — http://$ACH_HOST:$ACH_PORT/health"
+  log "next: $BIN api status   (API token is printed in logs/panel-api.log on first serve)"
+else
+  log "WARNING: panel API did not become healthy; last log lines:"
+  tail -n 20 "$ACH_HOME/logs/panel-api.log" 2>/dev/null || true
+  die "panel API failed to start (binary is installed at $BIN; state preserved in $ACH_HOME)"
+fi

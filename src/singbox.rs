@@ -1,0 +1,1144 @@
+//! sing-box config generation and sync.
+//!
+//! Design notes / honest limitations (std only, zero deps):
+//! - `generate(&State)` is pure. Reality keypairs and TLS certs must already
+//!   exist in state; `prepare(&mut State)` creates them (reality via the
+//!   `sing-box generate reality-keypair` CLI, certs via the `openssl` CLI)
+//!   and stores them. If those tools are absent, prepare returns named
+//!   errors — it never invents placeholder keys.
+//! - `sync(&State)` clones, prepares, writes etc/sing-box.json, persists
+//!   any newly generated keys/certs back to state.json, and runs
+//!   `sing-box check` only if a binary is actually present
+//!   (`$ACH_HOME/bin/sing-box` or on PATH). It does not download anything.
+//!   Callers holding a stale in-memory State should reload after sync, or
+//!   call `prepare` themselves before save+sync.
+//! - TLS inbounds reference cert files under etc/certs/<inbound-id>.crt/.key
+//!   (materialized by prepare/sync from the PEMs stored in state), because
+//!   sing-box `certificate_path`/`key_path` are unambiguous across versions.
+//! - sing-box has no "fallback" outbound: strategy `fallback` is emitted
+//!   as urltest with 10s interval and tolerance 0 (fast failover to the
+//!   currently fastest member), interrupt_exist_connections=false.
+//! - Fail-closed: a group with no enabled members, and any outbound whose
+//!   config is missing/invalid, is emitted as a `block` outbound under its
+//!   normal tag so route rules still resolve and traffic is dropped
+//!   instead of leaking direct.
+//! - Helper-backed kinds (awg/openvpn/xray) route via a local SOCKS port:
+//!   awg 19100+idx, openvpn 19200+idx, xray 19300+idx, where idx is the
+//!   outbound's index in state.outbounds (matching helpers::socks_port).
+//!   `extra.socks_port` overrides for those three kinds. tor is fixed at
+//!   127.0.0.1:9050, psiphon at 127.0.0.1:19081, matching helpers.
+
+use crate::json::{arr, b, n, obj, s, J};
+use crate::model::{Inbound, Outbound, State};
+use crate::util;
+use std::path::PathBuf;
+use std::process::Command;
+
+pub const CLASH_API_PORT: u16 = 19090;
+pub const TOR_SOCKS_PORT: u16 = 9050;
+pub const PSIPHON_SOCKS_PORT: u16 = 19081;
+
+pub fn inbound_tag(id: &str) -> String {
+    format!("in-{}", id)
+}
+pub fn outbound_tag(id: &str) -> String {
+    format!("out-{}", id)
+}
+pub fn group_tag(id: &str) -> String {
+    format!("grp-{}", id)
+}
+
+pub fn config_path() -> PathBuf {
+    util::home_dir().join("etc").join("sing-box.json")
+}
+pub fn cert_path(inbound_id: &str) -> PathBuf {
+    util::home_dir()
+        .join("etc")
+        .join("certs")
+        .join(format!("{}.crt", util::slug(inbound_id)))
+}
+pub fn key_path(inbound_id: &str) -> PathBuf {
+    util::home_dir()
+        .join("etc")
+        .join("certs")
+        .join(format!("{}.key", util::slug(inbound_id)))
+}
+
+/// Deterministic local SOCKS port for helper-backed outbounds.
+pub fn helper_socks_port(state: &State, outbound: &Outbound) -> Option<u16> {
+    let base: u16 = match outbound.kind.as_str() {
+        "awg" => 19100,
+        "openvpn" => 19200,
+        "xray" => 19300,
+        "tor" => return Some(TOR_SOCKS_PORT),
+        "psiphon" => return Some(PSIPHON_SOCKS_PORT),
+        _ => return None,
+    };
+    let override_port = outbound.extra.get_i64("socks_port");
+    if override_port > 0 && override_port <= 65535 {
+        return Some(override_port as u16);
+    }
+    // Overall index in state.outbounds, matching helpers::socks_port.
+    let idx = state
+        .outbounds
+        .iter()
+        .position(|o| o.id == outbound.id)
+        .unwrap_or(0);
+    if idx > 90 {
+        return None;
+    }
+    Some(base + idx as u16)
+}
+
+pub fn find_sing_box() -> Option<PathBuf> {
+    let local = util::home_dir().join("bin").join("sing-box");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(dir).join("sing-box");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(dir).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// SHA-256 fingerprint (lowercase hex) of the first certificate in a PEM.
+pub fn cert_fingerprint(pem: &str) -> Option<String> {
+    let mut b64 = String::new();
+    let mut inside = false;
+    for line in pem.lines() {
+        let line = line.trim();
+        if line.contains("BEGIN CERTIFICATE") {
+            inside = true;
+            continue;
+        }
+        if line.contains("END CERTIFICATE") {
+            break;
+        }
+        if inside {
+            b64.push_str(line);
+        }
+    }
+    if b64.is_empty() {
+        return None;
+    }
+    let der = util::b64_decode(&b64).ok()?;
+    Some(util::sha256_hex(&der))
+}
+
+/// Colon-separated uppercase form (Clash `fingerprint:` style).
+pub fn fingerprint_colon(hex: &str) -> String {
+    hex.chars()
+        .collect::<Vec<char>>()
+        .chunks(2)
+        .map(|c| c.iter().collect::<String>().to_uppercase())
+        .collect::<Vec<String>>()
+        .join(":")
+}
+
+fn effective_sni(state: &State, inbound: &Inbound) -> String {
+    if !inbound.sni.is_empty() {
+        inbound.sni.clone()
+    } else if !state.settings.sni.is_empty() {
+        state.settings.sni.clone()
+    } else if !inbound.host.is_empty() {
+        inbound.host.clone()
+    } else {
+        "www.microsoft.com".to_string()
+    }
+}
+
+/// Create missing reality keys / TLS certs in-place and materialize cert
+/// files. Returns human-readable errors (empty = all good); generation
+/// still proceeds for everything that could be prepared.
+pub fn prepare(state: &mut State) -> Vec<String> {
+    let mut errors = Vec::new();
+    let _ = util::ensure_dirs();
+
+    for idx in 0..state.inbounds.len() {
+        if !state.inbounds[idx].enabled {
+            continue;
+        }
+        let protocol = state.inbounds[idx].protocol.clone();
+        let name = state.inbounds[idx].name.clone();
+
+        if protocol == "vless-reality"
+            && state.inbounds[idx].extra.get_str("reality_private").is_empty()
+        {
+            match generate_reality_keypair() {
+                Ok((private, public)) => {
+                    let extra = &mut state.inbounds[idx].extra;
+                    extra.set("reality_private", s(&private));
+                    extra.set("reality_public", s(&public));
+                    if extra.get_str("short_id").is_empty() {
+                        let sid = util::rand_hex(4);
+                        extra.set("short_id", s(&sid));
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "inbound '{}': cannot generate reality keypair: {}",
+                    name, e
+                )),
+            }
+        }
+
+        if state.inbounds[idx].needs_tls() {
+            if state.inbounds[idx].cert_pem.trim().is_empty()
+                || state.inbounds[idx].cert_key_pem.trim().is_empty()
+            {
+                let cn = {
+                    let sni = effective_sni(state, &state.inbounds[idx]);
+                    if sni.is_empty() { "acheron".to_string() } else { sni }
+                };
+                match generate_self_signed(&state.inbounds[idx].id.clone(), &cn) {
+                    Ok((cert, key)) => {
+                        state.inbounds[idx].cert_pem = cert;
+                        state.inbounds[idx].cert_key_pem = key;
+                    }
+                    Err(e) => errors.push(format!(
+                        "inbound '{}': cannot generate TLS certificate: {}",
+                        name, e
+                    )),
+                }
+            }
+            if !state.inbounds[idx].cert_pem.trim().is_empty() {
+                if let Some(fp) = cert_fingerprint(&state.inbounds[idx].cert_pem) {
+                    state.inbounds[idx].cert_fingerprint = fp;
+                }
+                // Materialize files the generated config points at.
+                let id = state.inbounds[idx].id.clone();
+                if let Err(e) =
+                    util::write_atomic(&cert_path(&id), &state.inbounds[idx].cert_pem)
+                {
+                    errors.push(format!("inbound '{}': {}", name, e));
+                }
+                if let Err(e) =
+                    util::write_atomic(&key_path(&id), &state.inbounds[idx].cert_key_pem)
+                {
+                    errors.push(format!("inbound '{}': {}", name, e));
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn generate_reality_keypair() -> Result<(String, String), String> {
+    let bin = find_sing_box().ok_or_else(|| {
+        "sing-box binary not found (expected $ACH_HOME/bin/sing-box or on PATH); \
+         install the helper first"
+            .to_string()
+    })?;
+    let output = Command::new(&bin)
+        .args(["generate", "reality-keypair"])
+        .output()
+        .map_err(|e| format!("running {} failed: {}", bin.display(), e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "sing-box generate reality-keypair failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut private = String::new();
+    let mut public = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("PrivateKey:") {
+            private = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("PublicKey:") {
+            public = v.trim().to_string();
+        }
+    }
+    if private.is_empty() || public.is_empty() {
+        return Err(format!(
+            "could not parse reality keypair output: {}",
+            text.trim()
+        ));
+    }
+    Ok((private, public))
+}
+
+fn generate_self_signed(inbound_id: &str, cn: &str) -> Result<(String, String), String> {
+    let openssl = find_on_path("openssl").ok_or_else(|| {
+        "openssl CLI not found on PATH; provide cert_pem/cert_key_pem manually".to_string()
+    })?;
+    let _ = util::ensure_dirs();
+    let cert_file = cert_path(inbound_id);
+    let key_file = key_path(inbound_id);
+    let san = if util::valid_host(cn) && cn.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        format!("subjectAltName=IP:{}", cn)
+    } else if util::valid_host(cn) {
+        format!("subjectAltName=DNS:{}", cn)
+    } else {
+        "subjectAltName=DNS:localhost".to_string()
+    };
+    let cn_safe: String = cn
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let cn_safe = if cn_safe.is_empty() { "acheron".to_string() } else { cn_safe };
+    let output = Command::new(&openssl)
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+        ])
+        .arg(&key_file)
+        .arg("-out")
+        .arg(&cert_file)
+        .args(["-days", "3650", "-nodes", "-subj"])
+        .arg(format!("/CN={}", cn_safe))
+        .arg("-addext")
+        .arg(san)
+        .output()
+        .map_err(|e| format!("running openssl failed: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "openssl failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let cert = std::fs::read_to_string(&cert_file)
+        .map_err(|e| format!("reading generated cert failed: {}", e))?;
+    let key = std::fs::read_to_string(&key_file)
+        .map_err(|e| format!("reading generated key failed: {}", e))?;
+    Ok((cert, key))
+}
+
+/// Non-fatal problems a human should see (also included in sync report).
+pub fn config_warnings(state: &State) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for i in state.inbounds.iter().filter(|i| i.enabled) {
+        if i.protocol == "vless-reality" && i.extra.get_str("reality_private").is_empty() {
+            warnings.push(format!(
+                "inbound '{}' has no reality keys yet (sync generates them if sing-box is present)",
+                i.name
+            ));
+        }
+        if i.needs_tls() && i.cert_pem.trim().is_empty() {
+            warnings.push(format!(
+                "inbound '{}' has no TLS certificate yet (sync generates one if openssl is present)",
+                i.name
+            ));
+        }
+    }
+    for o in state.outbounds.iter().filter(|o| o.enabled) {
+        match o.kind.as_str() {
+            "wireguard" | "warp" if o.wg_profiles().is_empty() => {
+                warnings.push(format!(
+                    "outbound '{}' ({}) has no WireGuard profile; it will block traffic",
+                    o.name, o.kind
+                ));
+            }
+            "socks" | "http" if o.host.is_empty() || o.port == 0 => {
+                warnings.push(format!(
+                    "outbound '{}' ({}) has no host/port; it will block traffic",
+                    o.name, o.kind
+                ));
+            }
+            _ => {}
+        }
+    }
+    for g in &state.groups {
+        let enabled_members = g
+            .members
+            .iter()
+            .filter(|m| state.find_outbound(m).map(|o| o.enabled).unwrap_or(false))
+            .count();
+        if enabled_members == 0 {
+            warnings.push(format!(
+                "group '{}' has no enabled members; it will block traffic (fail-closed)",
+                g.name
+            ));
+        }
+    }
+    warnings
+}
+
+// ---- config generation ----
+
+fn users_json(state: &State, inbound: &Inbound) -> Vec<J> {
+    state
+        .users
+        .iter()
+        .filter(|u| u.active())
+        .map(|u| match inbound.protocol.as_str() {
+            "vless-reality" => {
+                let flow = {
+                    let f = inbound.extra.get_str("flow");
+                    if !f.is_empty() {
+                        f.to_string()
+                    } else {
+                        state.settings.flow.clone()
+                    }
+                };
+                if flow.is_empty() {
+                    obj(vec![("name", s(&u.name)), ("uuid", s(&u.uuid))])
+                } else {
+                    obj(vec![
+                        ("name", s(&u.name)),
+                        ("uuid", s(&u.uuid)),
+                        ("flow", s(&flow)),
+                    ])
+                }
+            }
+            "vless-ws" | "vless-grpc" => obj(vec![("name", s(&u.name)), ("uuid", s(&u.uuid))]),
+            "vmess-ws" | "vmess-tcp" => obj(vec![
+                ("name", s(&u.name)),
+                ("uuid", s(&u.uuid)),
+                ("alterId", n(0)),
+            ]),
+            "tuic" => obj(vec![
+                ("name", s(&u.name)),
+                ("uuid", s(&u.uuid)),
+                ("password", s(&u.uuid)),
+            ]),
+            // trojan / shadowsocks / anytls / hysteria2: password = user uuid.
+            _ => obj(vec![("name", s(&u.name)), ("password", s(&u.uuid))]),
+        })
+        .collect()
+}
+
+fn tls_inbound_json(state: &State, inbound: &Inbound) -> J {
+    let mut pairs: Vec<(&str, J)> = vec![
+        ("enabled", b(true)),
+        ("server_name", s(&effective_sni(state, inbound))),
+        (
+            "certificate_path",
+            s(&cert_path(&inbound.id).to_string_lossy()),
+        ),
+        ("key_path", s(&key_path(&inbound.id).to_string_lossy())),
+    ];
+    if matches!(inbound.protocol.as_str(), "hysteria2" | "tuic") {
+        pairs.push(("alpn", arr(vec![s("h3")])));
+    }
+    obj(pairs)
+}
+
+fn inbound_json(state: &State, inbound: &Inbound) -> J {
+    let typ = match inbound.protocol.as_str() {
+        "vless-reality" | "vless-ws" | "vless-grpc" => "vless",
+        "vmess-ws" | "vmess-tcp" => "vmess",
+        "shadowsocks" => "shadowsocks",
+        other => other, // trojan | anytls | hysteria2 | tuic
+    };
+    let mut pairs: Vec<(&str, J)> = vec![
+        ("type", s(typ)),
+        ("tag", s(&inbound_tag(&inbound.id))),
+        ("listen", s("::")),
+        ("listen_port", n(inbound.port as i64)),
+    ];
+    if inbound.protocol == "shadowsocks" {
+        let method = {
+            let m = inbound.extra.get_str("method");
+            // aes-256-gcm accepts the user uuid as password; SS2022 methods
+            // require base64 keys, so they are opt-in via extra.method.
+            if m.is_empty() { "aes-256-gcm" } else { m }
+        };
+        pairs.push(("method", s(method)));
+    }
+    pairs.push(("users", arr(users_json(state, inbound))));
+
+    match inbound.protocol.as_str() {
+        "vless-reality" => {
+            let sni = effective_sni(state, inbound);
+            let short_id = inbound.extra.get_str("short_id");
+            pairs.push((
+                "tls",
+                obj(vec![
+                    ("enabled", b(true)),
+                    ("server_name", s(&sni)),
+                    (
+                        "reality",
+                        obj(vec![
+                            ("enabled", b(true)),
+                            (
+                                "handshake",
+                                obj(vec![("server", s(&sni)), ("server_port", n(443))]),
+                            ),
+                            ("private_key", s(inbound.extra.get_str("reality_private"))),
+                            (
+                                "short_id",
+                                if short_id.is_empty() {
+                                    arr(vec![])
+                                } else {
+                                    arr(vec![s(short_id)])
+                                },
+                            ),
+                        ]),
+                    ),
+                ]),
+            ));
+        }
+        "vless-ws" | "vmess-ws" => {
+            let path = if inbound.path.is_empty() { "/" } else { &inbound.path };
+            let mut transport: Vec<(&str, J)> =
+                vec![("type", s("ws")), ("path", s(path))];
+            if !inbound.host.is_empty() {
+                transport.push(("headers", obj(vec![("Host", s(&inbound.host))])));
+            }
+            pairs.push(("transport", obj(transport)));
+            pairs.push(("tls", tls_inbound_json(state, inbound)));
+        }
+        "vless-grpc" => {
+            let service = if inbound.service_name.is_empty() {
+                "grpc"
+            } else {
+                &inbound.service_name
+            };
+            pairs.push((
+                "transport",
+                obj(vec![("type", s("grpc")), ("service_name", s(service))]),
+            ));
+            pairs.push(("tls", tls_inbound_json(state, inbound)));
+        }
+        "vmess-tcp" => {}
+        "hysteria2" => {
+            let obfs = inbound.extra.get_str("obfs_password");
+            if !obfs.is_empty() {
+                pairs.push((
+                    "obfs",
+                    obj(vec![("type", s("salamander")), ("password", s(obfs))]),
+                ));
+            }
+            pairs.push(("tls", tls_inbound_json(state, inbound)));
+        }
+        "tuic" => {
+            let cc = {
+                let v = inbound.extra.get_str("congestion_control");
+                if v.is_empty() { "bbr" } else { v }
+            };
+            pairs.push(("congestion_control", s(cc)));
+            pairs.push(("tls", tls_inbound_json(state, inbound)));
+        }
+        _ => {
+            // trojan | anytls
+            pairs.push(("tls", tls_inbound_json(state, inbound)));
+        }
+    }
+    obj(pairs)
+}
+
+struct WgPeer {
+    address: String,
+    port: u16,
+    public_key: String,
+    preshared_key: String,
+    allowed_ips: Vec<String>,
+    keepalive: i64,
+}
+
+struct WgConfig {
+    private_key: String,
+    addresses: Vec<String>,
+    mtu: i64,
+    peers: Vec<WgPeer>,
+}
+
+fn parse_wg_config(text: &str) -> Result<WgConfig, String> {
+    let mut cfg = WgConfig {
+        private_key: String::new(),
+        addresses: Vec::new(),
+        mtu: 0,
+        peers: Vec::new(),
+    };
+    let mut section = "";
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = if line.eq_ignore_ascii_case("[interface]") {
+                "interface"
+            } else if line.eq_ignore_ascii_case("[peer]") {
+                cfg.peers.push(WgPeer {
+                    address: String::new(),
+                    port: 0,
+                    public_key: String::new(),
+                    preshared_key: String::new(),
+                    allowed_ips: Vec::new(),
+                    keepalive: 0,
+                });
+                "peer"
+            } else {
+                ""
+            };
+            continue;
+        }
+        let (key, value) = match line.split_once('=') {
+            Some((k, v)) => (k.trim().to_lowercase(), v.trim()),
+            None => continue,
+        };
+        match (section, key.as_str()) {
+            ("interface", "privatekey") => cfg.private_key = value.to_string(),
+            ("interface", "address") => {
+                cfg.addresses = value
+                    .split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            }
+            ("interface", "mtu") => cfg.mtu = value.parse().unwrap_or(0),
+            ("peer", "publickey") => {
+                if let Some(p) = cfg.peers.last_mut() {
+                    p.public_key = value.to_string();
+                }
+            }
+            ("peer", "presharedkey") => {
+                if let Some(p) = cfg.peers.last_mut() {
+                    p.preshared_key = value.to_string();
+                }
+            }
+            ("peer", "allowedips") => {
+                if let Some(p) = cfg.peers.last_mut() {
+                    p.allowed_ips = value
+                        .split(',')
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .collect();
+                }
+            }
+            ("peer", "endpoint") => {
+                if let Some(p) = cfg.peers.last_mut() {
+                    if let Some((host, port)) = value.rsplit_once(':') {
+                        p.address = host.trim_matches(|c| c == '[' || c == ']').to_string();
+                        p.port = port.trim().parse().unwrap_or(0);
+                    } else {
+                        p.address = value.to_string();
+                    }
+                }
+            }
+            ("peer", "persistentkeepalive") => {
+                if let Some(p) = cfg.peers.last_mut() {
+                    p.keepalive = value.parse().unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    if cfg.private_key.is_empty() {
+        return Err("wireguard config has no PrivateKey".to_string());
+    }
+    if cfg.peers.is_empty() || cfg.peers.iter().any(|p| p.public_key.is_empty()) {
+        return Err("wireguard config has no complete [Peer]".to_string());
+    }
+    if cfg.addresses.is_empty() {
+        cfg.addresses = vec!["172.16.0.2/32".to_string()];
+    }
+    Ok(cfg)
+}
+
+fn wg_endpoint_json(tag: &str, cfg: &WgConfig) -> J {
+    let peers: Vec<J> = cfg
+        .peers
+        .iter()
+        .map(|p| {
+            let mut pairs: Vec<(&str, J)> = vec![
+                ("address", s(&p.address)),
+                ("port", n(p.port as i64)),
+                ("public_key", s(&p.public_key)),
+            ];
+            if !p.preshared_key.is_empty() {
+                pairs.push(("pre_shared_key", s(&p.preshared_key)));
+            }
+            let allowed = if p.allowed_ips.is_empty() {
+                vec!["0.0.0.0/0".to_string(), "::/0".to_string()]
+            } else {
+                p.allowed_ips.clone()
+            };
+            pairs.push((
+                "allowed_ips",
+                arr(allowed.iter().map(|a| s(a)).collect()),
+            ));
+            if p.keepalive > 0 {
+                pairs.push(("persistent_keepalive_interval", n(p.keepalive)));
+            }
+            obj(pairs)
+        })
+        .collect();
+    let mut pairs: Vec<(&str, J)> = vec![
+        ("type", s("wireguard")),
+        ("tag", s(tag)),
+        (
+            "address",
+            arr(cfg.addresses.iter().map(|a| s(a)).collect()),
+        ),
+        ("private_key", s(&cfg.private_key)),
+        ("peers", arr(peers)),
+    ];
+    if cfg.mtu > 0 {
+        pairs.push(("mtu", n(cfg.mtu)));
+    }
+    obj(pairs)
+}
+
+fn block_outbound(tag: &str) -> J {
+    obj(vec![("type", s("block")), ("tag", s(tag))])
+}
+
+fn socks_outbound(tag: &str, port: u16) -> J {
+    obj(vec![
+        ("type", s("socks")),
+        ("tag", s(tag)),
+        ("server", s("127.0.0.1")),
+        ("server_port", n(port as i64)),
+        ("version", s("5")),
+    ])
+}
+
+/// Returns (outbounds, endpoints) contributed by one outbound definition.
+fn outbound_json(state: &State, outbound: &Outbound) -> (Vec<J>, Vec<J>) {
+    let tag = outbound_tag(&outbound.id);
+    if !outbound.enabled {
+        return (vec![block_outbound(&tag)], Vec::new());
+    }
+    match outbound.kind.as_str() {
+        "direct" => (vec![obj(vec![("type", s("direct")), ("tag", s(&tag))])], Vec::new()),
+        "socks" | "http" => {
+            if outbound.host.is_empty() || outbound.port == 0 {
+                return (vec![block_outbound(&tag)], Vec::new());
+            }
+            let mut pairs: Vec<(&str, J)> = vec![
+                ("type", s(&outbound.kind)),
+                ("tag", s(&tag)),
+                ("server", s(&outbound.host)),
+                ("server_port", n(outbound.port as i64)),
+            ];
+            if outbound.kind == "socks" {
+                pairs.push(("version", s("5")));
+            }
+            if !outbound.username.is_empty() {
+                pairs.push(("username", s(&outbound.username)));
+            }
+            if !outbound.password.is_empty() {
+                pairs.push(("password", s(&outbound.password)));
+            }
+            (vec![obj(pairs)], Vec::new())
+        }
+        "wireguard" | "warp" => {
+            let profiles = outbound.wg_profiles();
+            let parsed: Vec<WgConfig> = profiles
+                .iter()
+                .filter_map(|p| parse_wg_config(&p.wg_config).ok())
+                .collect();
+            if parsed.is_empty() {
+                return (vec![block_outbound(&tag)], Vec::new());
+            }
+            if parsed.len() == 1 {
+                (Vec::new(), vec![wg_endpoint_json(&tag, &parsed[0])])
+            } else {
+                let mut endpoints = Vec::new();
+                let mut member_tags = Vec::new();
+                for (i, cfg) in parsed.iter().enumerate() {
+                    let ptag = format!("{}-p{}", tag, i);
+                    member_tags.push(ptag.clone());
+                    endpoints.push(wg_endpoint_json(&ptag, cfg));
+                }
+                let group = obj(vec![
+                    ("type", s("urltest")),
+                    ("tag", s(&tag)),
+                    (
+                        "outbounds",
+                        arr(member_tags.iter().map(|t| s(t)).collect()),
+                    ),
+                    ("url", s("https://www.gstatic.com/generate_204")),
+                    ("interval", s("3m")),
+                    ("tolerance", n(50)),
+                    ("interrupt_exist_connections", b(false)),
+                ]);
+                (vec![group], endpoints)
+            }
+        }
+        "tor" | "psiphon" | "awg" | "openvpn" | "xray" => {
+            match helper_socks_port(state, outbound) {
+                Some(port) => (vec![socks_outbound(&tag, port)], Vec::new()),
+                None => (vec![block_outbound(&tag)], Vec::new()),
+            }
+        }
+        _ => (vec![block_outbound(&tag)], Vec::new()),
+    }
+}
+
+fn group_json(state: &State, group: &crate::model::Group) -> J {
+    let tag = group_tag(&group.id);
+    let member_tags: Vec<String> = group
+        .members
+        .iter()
+        .filter_map(|m| state.find_outbound(m))
+        .filter(|o| o.enabled)
+        .map(|o| outbound_tag(&o.id))
+        .collect();
+    if member_tags.is_empty() {
+        return block_outbound(&tag);
+    }
+    match group.strategy.as_str() {
+        "urltest" => obj(vec![
+            ("type", s("urltest")),
+            ("tag", s(&tag)),
+            ("outbounds", arr(member_tags.iter().map(|t| s(t)).collect())),
+            ("url", s("https://www.gstatic.com/generate_204")),
+            ("interval", s("3m")),
+            ("tolerance", n(50)),
+            ("interrupt_exist_connections", b(false)),
+        ]),
+        "fallback" => obj(vec![
+            // sing-box has no fallback type; fast urltest is the honest
+            // equivalent (see module docs).
+            ("type", s("urltest")),
+            ("tag", s(&tag)),
+            ("outbounds", arr(member_tags.iter().map(|t| s(t)).collect())),
+            ("url", s("https://www.gstatic.com/generate_204")),
+            ("interval", s("10s")),
+            ("tolerance", n(0)),
+            ("interrupt_exist_connections", b(false)),
+        ]),
+        _ => {
+            // selector
+            let default_tag = state
+                .find_outbound(&group.selected)
+                .filter(|o| o.enabled)
+                .map(|o| outbound_tag(&o.id))
+                .filter(|t| member_tags.contains(t))
+                .unwrap_or_else(|| member_tags[0].clone());
+            obj(vec![
+                ("type", s("selector")),
+                ("tag", s(&tag)),
+                ("outbounds", arr(member_tags.iter().map(|t| s(t)).collect())),
+                ("default", s(&default_tag)),
+                ("interrupt_exist_connections", b(false)),
+            ])
+        }
+    }
+}
+
+/// Tag traffic should go to for a (user, inbound) pair.
+fn route_tag(state: &State, user_group: &str, inbound: &Inbound) -> String {
+    if let Some(g) = state.find_group(user_group) {
+        return group_tag(&g.id);
+    }
+    if let Some(g) = state.find_group(&inbound.outbound_group) {
+        return group_tag(&g.id);
+    }
+    if let Some(g) = state.default_group() {
+        return group_tag(&g.id);
+    }
+    "direct".to_string()
+}
+
+pub fn generate(state: &State) -> J {
+    let inbounds: Vec<J> = state
+        .inbounds
+        .iter()
+        .filter(|i| i.enabled)
+        .map(|i| inbound_json(state, i))
+        .collect();
+
+    let mut outbounds: Vec<J> = Vec::new();
+    let mut endpoints: Vec<J> = Vec::new();
+    for o in &state.outbounds {
+        let (mut obs, mut eps) = outbound_json(state, o);
+        outbounds.append(&mut obs);
+        endpoints.append(&mut eps);
+    }
+    for g in &state.groups {
+        outbounds.push(group_json(state, g));
+    }
+    if state.groups.is_empty() && state.find_outbound("direct").is_none() {
+        outbounds.push(obj(vec![("type", s("direct")), ("tag", s("direct"))]));
+    }
+
+    // Route rules: per inbound, group active users by effective group.
+    let mut rules: Vec<J> = vec![obj(vec![("action", s("sniff"))])];
+    for inbound in state.inbounds.iter().filter(|i| i.enabled) {
+        let mut by_tag: Vec<(String, Vec<String>)> = Vec::new();
+        for user in state.users.iter().filter(|u| u.active()) {
+            let tag = route_tag(state, &user.outbound_group, inbound);
+            if let Some(entry) = by_tag.iter_mut().find(|(t, _)| *t == tag) {
+                entry.1.push(user.name.clone());
+            } else {
+                by_tag.push((tag, vec![user.name.clone()]));
+            }
+        }
+        for (tag, names) in by_tag {
+            rules.push(obj(vec![
+                ("inbound", arr(vec![s(&inbound_tag(&inbound.id))])),
+                ("auth_user", arr(names.iter().map(|nm| s(nm)).collect())),
+                ("outbound", s(&tag)),
+            ]));
+        }
+    }
+    let final_tag = match state.default_group() {
+        Some(g) => group_tag(&g.id),
+        None => state
+            .find_outbound("direct")
+            .map(|o| outbound_tag(&o.id))
+            .unwrap_or_else(|| "direct".to_string()),
+    };
+
+    let mut clash: Vec<(&str, J)> = vec![(
+        "external_controller",
+        s(&format!("127.0.0.1:{}", CLASH_API_PORT)),
+    )];
+    if !state.api_token.is_empty() {
+        // Reuse the panel api_token as the clash secret (documented).
+        clash.push(("secret", s(&state.api_token)));
+    }
+
+    let mut root: Vec<(&str, J)> = vec![
+        (
+            "log",
+            obj(vec![("level", s("info")), ("timestamp", b(true))]),
+        ),
+        ("inbounds", arr(inbounds)),
+        ("outbounds", arr(outbounds)),
+    ];
+    if !endpoints.is_empty() {
+        root.push(("endpoints", arr(endpoints)));
+    }
+    root.push((
+        "route",
+        obj(vec![("rules", arr(rules)), ("final", s(&final_tag))]),
+    ));
+    root.push((
+        "experimental",
+        obj(vec![
+            ("clash_api", obj(clash)),
+            (
+                "cache_file",
+                obj(vec![
+                    ("enabled", b(true)),
+                    (
+                        "path",
+                        s(&util::home_dir()
+                            .join("etc")
+                            .join("cache.db")
+                            .to_string_lossy()),
+                    ),
+                ]),
+            ),
+        ]),
+    ));
+    obj(root)
+}
+
+/// Prepare + write config + verify with `sing-box check` when present.
+/// Report: {ok, config_verified, binary_present, error, warnings, path}.
+pub fn sync(state: &State) -> J {
+    let mut prepared = state.clone();
+    let mut errors = prepare(&mut prepared);
+    let config = generate(&prepared);
+    let warnings = config_warnings(&prepared);
+    let path = config_path();
+
+    if let Err(e) = util::ensure_dirs().and_then(|_| util::write_atomic(&path, &config.pretty())) {
+        errors.push(e);
+    }
+    // Persist generated keys/certs so links and the next sync agree.
+    if prepared.to_json().stringify() != state.to_json().stringify() {
+        if let Err(e) = crate::state::save(&prepared) {
+            errors.push(format!("persisting generated keys/certs failed: {}", e));
+        }
+    }
+
+    let binary = find_sing_box();
+    let mut verified = false;
+    if let Some(bin) = &binary {
+        match Command::new(bin)
+            .arg("check")
+            .arg("-c")
+            .arg(&path)
+            .output()
+        {
+            Ok(output) if output.status.success() => verified = true,
+            Ok(output) => {
+                let detail = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                errors.push(format!(
+                    "sing-box check failed: {}",
+                    detail.trim().chars().take(2000).collect::<String>()
+                ));
+            }
+            Err(e) => errors.push(format!("running sing-box check failed: {}", e)),
+        }
+    }
+
+    obj(vec![
+        ("ok", b(errors.is_empty())),
+        ("config_verified", b(verified)),
+        ("binary_present", b(binary.is_some())),
+        ("error", s(&errors.join("; "))),
+        ("warnings", arr(warnings.iter().map(|w| s(w)).collect())),
+        ("path", s(&path.to_string_lossy())),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Group, Outbound, Profile, User};
+
+    const WG: &str = "[Interface]\nPrivateKey = YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 172.16.0.2/32\nDNS = 1.1.1.1\nMTU = 1280\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = engage.cloudflareclient.com:2408\nPersistentKeepalive = 25\n";
+
+    fn sample() -> State {
+        let mut st = State::default_state();
+        st.users.push(User {
+            id: "u1".to_string(),
+            name: "🔥 Mahdi".to_string(),
+            uuid: "11111111-2222-4333-8444-555555555555".to_string(),
+            ..User::default()
+        });
+        let mut inbound = Inbound {
+            id: "reality".to_string(),
+            name: "Reality".to_string(),
+            protocol: "vless-reality".to_string(),
+            port: 25338,
+            sni: "www.microsoft.com".to_string(),
+            ..Inbound::default()
+        };
+        inbound.extra.set("reality_private", s("priv"));
+        inbound.extra.set("reality_public", s("pub"));
+        inbound.extra.set("short_id", s("abcd1234"));
+        st.inbounds.push(inbound);
+        st.outbounds.push(Outbound {
+            id: "proton".to_string(),
+            name: "Proton".to_string(),
+            kind: "wireguard".to_string(),
+            profiles: vec![
+                Profile { name: "NL".to_string(), wg_config: WG.to_string() },
+                Profile { name: "DE".to_string(), wg_config: WG.to_string() },
+            ],
+            ..Outbound::default()
+        });
+        st.outbounds.push(Outbound {
+            id: "psiphon".to_string(),
+            name: "Psiphon".to_string(),
+            kind: "psiphon".to_string(),
+            ..Outbound::default()
+        });
+        st.groups.push(Group {
+            id: "fast".to_string(),
+            name: "Fast".to_string(),
+            strategy: "urltest".to_string(),
+            members: vec!["proton".to_string(), "psiphon".to_string()],
+            selected: String::new(),
+        });
+        st.groups[0].members = vec!["direct".to_string(), "proton".to_string()];
+        st.groups[0].selected = "proton".to_string();
+        st
+    }
+
+    #[test]
+    fn generate_multi_outbound_group_interrupt_false() {
+        let st = sample();
+        let cfg = generate(&st);
+        let text = cfg.stringify();
+
+        // Multi-profile WG: two endpoints + urltest group out-proton.
+        let endpoints = cfg.get_arr("endpoints");
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].get_str("tag"), "out-proton-p0");
+        assert_eq!(endpoints[0].get_str("type"), "wireguard");
+
+        let outbounds = cfg.get_arr("outbounds");
+        let wg_group = outbounds
+            .iter()
+            .find(|o| o.get_str("tag") == "out-proton")
+            .expect("wg urltest group");
+        assert_eq!(wg_group.get_str("type"), "urltest");
+        assert_eq!(wg_group.get_arr("outbounds").len(), 2);
+        assert!(!wg_group.get_bool("interrupt_exist_connections"));
+
+        let fast = outbounds
+            .iter()
+            .find(|o| o.get_str("tag") == "grp-fast")
+            .expect("fast group");
+        assert_eq!(fast.get_str("type"), "urltest");
+        assert!(!fast.get_bool("interrupt_exist_connections"));
+
+        let psiphon = outbounds
+            .iter()
+            .find(|o| o.get_str("tag") == "out-psiphon")
+            .expect("psiphon socks");
+        assert_eq!(psiphon.get_i64("server_port"), 19081);
+
+        // Reality inbound carries user + keys; route rule auth_user -> default group.
+        assert!(text.contains("\"private_key\":\"priv\""));
+        assert!(text.contains("🔥 Mahdi"));
+        assert!(text.contains("\"auth_user\""));
+        assert!(text.contains("\"final\":\"grp-default\""));
+        assert!(text.contains("127.0.0.1:19090"));
+    }
+
+    #[test]
+    fn empty_group_blocks_and_helper_ports() {
+        let mut st = sample();
+        st.groups.push(Group {
+            id: "empty".to_string(),
+            name: "Empty".to_string(),
+            strategy: "selector".to_string(),
+            members: vec![],
+            selected: String::new(),
+        });
+        st.outbounds.push(Outbound {
+            id: "awg1".to_string(),
+            name: "AWG".to_string(),
+            kind: "awg".to_string(),
+            ..Outbound::default()
+        });
+        let cfg = generate(&st);
+        let empty = cfg
+            .get_arr("outbounds")
+            .iter()
+            .find(|o| o.get_str("tag") == "grp-empty")
+            .unwrap()
+            .clone();
+        assert_eq!(empty.get_str("type"), "block");
+        let awg = st.find_outbound("awg1").unwrap().clone();
+        // awg1 is outbounds[3] (direct, proton, psiphon, awg1): 19100+3.
+        assert_eq!(helper_socks_port(&st, &awg), Some(19103));
+        assert!(config_warnings(&st).iter().any(|w| w.contains("Empty")));
+    }
+
+    #[test]
+    fn cert_fingerprint_from_pem() {
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            util::b64_encode(b"fake-der")
+        );
+        assert_eq!(
+            cert_fingerprint(&pem).unwrap(),
+            util::sha256_hex(b"fake-der")
+        );
+        assert_eq!(fingerprint_colon("abcd"), "AB:CD");
+    }
+}

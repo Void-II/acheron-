@@ -1,0 +1,143 @@
+# Acheron v0.1.0
+
+CLI/API-only server panel: sing-box core, no root, no systemd, zero
+dependencies (Rust std only, edition 2021). Built for sandboxes and small
+hosts where you have SSH + a few ports and nothing else. A separate panel
+(e.g. on Vercel) drives it over the HTTP API or by running
+`acheron api <cmd>` over SSH — see [docs/api.md](docs/api.md).
+
+## What it does
+
+- **Users** with UUID, enable/disable, expiry, traffic limit, per-user sub
+  token, per-user outbound group.
+- **Inbounds**: VLESS Reality / WS / gRPC, VMess WS / TCP, Trojan,
+  Shadowsocks, AnyTLS, Hysteria2, TUIC. TLS inbounds get a self-signed cert
+  (via `openssl` CLI) with `pinSHA256` in client links — no `allowInsecure`.
+- **Outbounds**: direct, SOCKS, HTTP, WireGuard (multi-profile, urltest),
+  AmneziaWG (wireproxy-awg), OpenVPN, Xray, Tor, Psiphon, WARP.
+  **Groups**: urltest / selector / fallback over outbound ids, per-inbound
+  and per-user routing, fail-closed (a group with no enabled members blocks
+  instead of leaking direct).
+- **Subscriptions**: base64 / plain / sing-box JSON / Clash, emoji remarks,
+  remark template, Cloudflare variants when a cloudflared tunnel is up.
+- **DNS tunnels**: dnstt / slipstream / vaydns servers with NS-delegation
+  docs.
+- **Cloudflared**: quick (`*.trycloudflare.com`) or token/named tunnel
+  reverse proxy for WS inbounds — no Workers involved.
+- **Helpers**: pinned downloads (sing-box, xray, cloudflared) with optional
+  SHA-256 verification; tor/psiphon idle-sleep (30 min / 10 min) with
+  wake-on-demand.
+- **Services**: pidfile supervision for sing-box, panel API, cloudflared,
+  DNS tunnels and helpers; nuclear stop/start; detached self-update.
+
+## Install
+
+```sh
+# from a source checkout (needs cargo):
+ACH_PORT=12080 ACH_SANDBOX=1 sh install.sh
+
+# or pipe it, with a release asset:
+curl -fsSL <install.sh URL> | ACH_RELEASE_URL=<asset URL> sh
+```
+
+Environment: `ACH_HOME` (state dir, default `~/.acheron`, preserved across
+updates), `ACH_PORT` (default `12080`), `ACH_HOST` (default `127.0.0.1`),
+`ACH_SANDBOX=1`, `ACH_SRC`, `ACH_RELEASE_URL`, `ACH_RELEASE_SHA256`
+(verified when set), `ACH_NO_START=1`.
+
+The installer builds from source when cargo + source are present, else
+downloads `ACH_RELEASE_URL` (raw binary / `.tar.gz` / `.zip`), else fails
+with instructions. It never overwrites `state.json`, stops the old panel API
+by pidfile, swaps the binary, restarts, and health-checks
+`http://127.0.0.1:$ACH_PORT/health`.
+
+## Layout (`$ACH_HOME`, default `~/.acheron`)
+
+```
+state.json          all panel state (users/inbounds/outbounds/groups/…)
+services.conf       install-time env snapshot
+install.sh          copy of the installer (used by self-update)
+bin/                acheron + downloaded helpers (sing-box, xray, …)
+etc/sing-box.json   generated sing-box config
+etc/certs/          inbound certificates
+etc/helpers/<id>/   per-outbound helper configs (tor data, psiphon, xray…)
+etc/dns/<id>/       DNS tunnel keys (dnstt server.key/server.pub)
+etc/helper-checksums.conf   optional name=<sha256> pins for helper downloads
+etc/update.env      saved env for self-update
+logs/               panel-api, singbox, cloudflared, helper-*, dns-*, update
+run/                pidfiles + helper last-used stamps
+```
+
+## Quick start
+
+```sh
+~/.acheron/bin/acheron api status
+~/.acheron/bin/acheron api users add --name alice
+~/.acheron/bin/acheron api inbounds create --protocol vless-reality --port 25338
+~/.acheron/bin/acheron api sync
+~/.acheron/bin/acheron api sub fetch alice
+~/.acheron/bin/acheron serve --port 12080   # HTTP API (token printed on start)
+```
+
+Every mutation validates, saves, and re-syncs the sing-box config; the sync
+report (`{ok, config_verified, error}`) is included in the reply. If the
+sing-box binary is missing it is downloaded (pinned) or the error says why
+not — sync never claims verified when it is not.
+
+## Sandbox notes
+
+- No root/systemd: everything is a detached process + pidfile under
+  `$ACH_HOME`. If the sandbox reboots, re-run `install.sh` (state is kept)
+  or `acheron api services nuclear-start` plus `acheron serve`.
+- Keep the panel API on loopback (`ACH_HOST=127.0.0.1`) and reach it with
+  `ssh -L 12080:127.0.0.1:12080 host` or a cloudflared tunnel. The HTTP API
+  is plain HTTP (std-only, no TLS); the bearer token is the only auth, so
+  never expose it raw on a public port.
+- Ports: panel API (default 12080), sing-box clash_api `127.0.0.1:19090`,
+  tor SOCKS 9050, psiphon SOCKS 19081, helper SOCKS 19100+/19200+/19300+
+  (awg/openvpn/xray by outbound index), plus your inbound and DNS-tunnel
+  ports. DNS tunnels need UDP reachability on their listen port (or a
+  forwarder); many sandboxes only expose TCP — check before delegating NS.
+- RAM: sing-box + panel are small; tor/psiphon are the heavy helpers, which
+  is why they idle-sleep. Wake them with `acheron api outbounds wake <id>`.
+- Terms: run this for your own devices. Sharing configs/sub links or running
+  a public proxy/VPN for others is banned on typical free sandbox providers
+  and risks suspension without notice.
+
+## Honest stubs / limitations (v0.1.0)
+
+- Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
+  and cloudflared (2025.5.0). SHA-256 is verified **when configured**
+  (`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf`;
+  `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads). We do not ship
+  invented checksums.
+- `wireproxy-awg`, `openvpn`, `tor`, `psiphon`, `dnstt-server`,
+  `slipstream-server`, `vaydns` have no stable official static-binary URL we
+  can pin: put the binary on `PATH` / in `$ACH_HOME/bin`, or set
+  `ACH_HELPER_URL_<NAME>`. The error message says exactly this.
+- OpenVPN outbound: config is written and the process is started, but
+  OpenVPN normally needs TUN + root/CAP_NET_ADMIN and exposes no SOCKS proxy
+  itself; in a no-root sandbox expect it to exit (the log tail is returned).
+  `extra.openvpn_args` is appended for admins with a userspace setup.
+- Psiphon: config is generated (SOCKS port, region, data dir);
+  `extra.propagation_channel_id` / `extra.sponsor_id` are passed through if
+  set. Without valid embedded values the core may refuse to connect — check
+  `logs/helper-<id>.log`.
+- Idle sleep is a check function (`helpers::check_idle`), not a daemon:
+  `acheron serve` or a periodic CLI call must invoke it. Wake is explicit
+  (`outbounds wake`), not traffic-triggered.
+- WireGuard outbound test uses sing-box clash_api delay (per-profile when
+  profile tags exist); it reports delay, not an exit IP.
+- Self-update needs `ACH_INSTALL_URL` or `ACH_RELEASE_URL`; update check
+  needs `ACH_VERSION_URL` or `ACH_LATEST_VERSION`. Without them both say so
+  instead of guessing.
+- DNS tunnel key generation is implemented for dnstt (`-gen-key`);
+  slipstream/vaydns use their server defaults (check their logs/docs for
+  client parameters).
+
+## Docs
+
+- [docs/api.md](docs/api.md) — full CLI + HTTP API reference for panel
+  integration, DNS NS delegation, cloudflared, error format.
+
+License: GPL-3.0-or-later.
