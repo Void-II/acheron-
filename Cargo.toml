@@ -1,8 +1,8 @@
 [package]
 name = "acheron"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "Acheron v0.1.0 — CLI/API-only server panel (sing-box core, sandbox/no-root, multi-outbound groups, DNS tunnels)."
+description = "Acheron v0.1.1 — CLI/API-only server panel (sing-box core, sandbox/no-root, multi-outbound groups, DNS tunnels)."
 license = "GPL-3.0-or-later"
 
 [dependencies]

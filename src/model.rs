@@ -492,7 +492,7 @@ impl Default for DnsTunnel {
             kind: "dnstt".to_string(),
             domain: String::new(),
             listen_port: 53,
-            upstream_port: 0,
+            upstream_port: 1080,
             enabled: true,
         }
     }

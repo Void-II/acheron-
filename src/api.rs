@@ -1183,7 +1183,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.1.0 — CLI/API-only server panel (sing-box core)
+acheron 0.1.1 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output

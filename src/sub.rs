@@ -44,10 +44,14 @@ fn link_host(state: &State, inbound: &Inbound) -> String {
 }
 
 fn link_sni(state: &State, inbound: &Inbound, host: &str) -> String {
-    if !inbound.sni.is_empty() {
+    let usable = |s: &str| !s.is_empty() && s != "127.0.0.1" && s != "localhost";
+    if usable(&inbound.sni) {
         inbound.sni.clone()
-    } else if !state.settings.sni.is_empty() {
+    } else if usable(&state.settings.sni) {
         state.settings.sni.clone()
+    } else if inbound.protocol.contains("reality") {
+        // Reality dest SNI must be a real site, never the link host/IP.
+        "www.microsoft.com".to_string()
     } else {
         host.to_string()
     }

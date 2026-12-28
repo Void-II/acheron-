@@ -17,8 +17,38 @@ pub fn load() -> State {
         return State::default_state();
     }
     match J::parse(&text) {
-        Ok(j) => State::from_json(&j),
+        Ok(j) => {
+            let mut st = State::from_json(&j);
+            heal_groups(&mut st);
+            st
+        }
         Err(_) => State::default_state(),
+    }
+}
+
+/// Self-heal group routing written by older/buggy clients: members that
+/// are not real outbounds (e.g. the group name itself) are dropped and
+/// an invalid `selected` resets to the first member, instead of every
+/// mutation/sync failing validation until hand-edited.
+fn heal_groups(st: &mut State) {
+    let outbound_ids: Vec<String> = st.outbounds.iter().map(|o| o.id.clone()).collect();
+    for g in &mut st.groups {
+        g.members.retain(|m| {
+            outbound_ids.iter().any(|id| id == m)
+                || st.outbounds.iter().any(|o| &o.name == m)
+        });
+        // Normalize member names to ids.
+        for m in &mut g.members {
+            if let Some(o) = st.outbounds.iter().find(|o| &o.name == m) {
+                *m = o.id.clone();
+            }
+        }
+        g.members.dedup();
+        let selected_ok = g.members.iter().any(|m| m == &g.selected)
+            || st.outbounds.iter().any(|o| o.name == g.selected && g.members.contains(&o.id));
+        if !selected_ok {
+            g.selected = g.members.first().cloned().unwrap_or_default();
+        }
     }
 }
 

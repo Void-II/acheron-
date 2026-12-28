@@ -1,4 +1,4 @@
-//! Acheron v0.1.0 — CLI/API-only server panel.
+//! Acheron v0.1.1 — CLI/API-only server panel.
 //! Module ownership per SPEC.md: this file only declares modules and
 //! hands argv to `api::run`.
 
