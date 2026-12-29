@@ -24,6 +24,11 @@
 //!   `render(..., cf)` uses the passed hostname, and `None` also falls
 //!   back to services::cloudflared_hostname(state). Use `user_links_cf` with an
 //!   explicit Option when "no CF variant" must be forced via render_cf.
+//! - Naming (0.3.1): no inbound prefix, no `· CF` clutter. Variant =
+//!   outbound name alone; base = selected outbound name when outbound
+//!   variants are emitted, else the inbound name alone. CF twin carries
+//!   the identical clean name; clash (unique names required) suffixes
+//!   duplicates with a superscript number (¹²³, no parentheses).
 //! - One base config per enabled inbound, always carrying the user's
 //!   own UUID (never a derived/per-outbound credential), routed to
 //!   the effective attachment (user's outbounds, else inbound's, else
@@ -93,7 +98,63 @@ fn link_sni(state: &State, inbound: &Inbound, host: &str) -> String {
     }
 }
 
-/// Remark. Empty template: inbound name. {outbound} renders the
+/// Superscript number, no parentheses: 1 -> ¹, 12 -> ¹².
+pub fn superscript_number(n: usize) -> String {
+    const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    n.to_string()
+        .chars()
+        .map(|c| DIGITS[c as usize - '0' as usize])
+        .collect()
+}
+
+fn is_ip_segment(s: &str) -> bool {
+    let t = s.trim().trim_start_matches('[').trim_end_matches(']');
+    if t.split('.').count() == 4
+        && t.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().map(|v| v <= 255).unwrap_or(false))
+    {
+        return true;
+    }
+    t.contains(':') && t.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+}
+
+/// Clean a generated/stored config name: drop a leading inbound/protocol
+/// segment ("ws · X" -> "X") and trailing "· CF" / "· <ip>" segments.
+/// Emoji/flags/superscript letters roundtrip verbatim.
+pub fn clean_config_name(name: &str) -> String {
+    const PREFIX: &[&str] = &[
+        "ws", "grpc", "xhttp", "splithttp", "vless", "vmess", "trojan", "ss",
+        "shadowsocks", "hysteria2", "hy2", "tuic", "anytls", "mtproto",
+        "reality", "tcp", "tls", "shadowtls", "shadow-tls", "wireguard",
+        "wg", "awg", "httpupgrade",
+    ];
+    let mut parts: Vec<&str> = name
+        .split('·')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    while parts.len() > 1 {
+        let last = parts[parts.len() - 1];
+        if last.eq_ignore_ascii_case("cf")
+            || last.eq_ignore_ascii_case("cloudflare")
+            || is_ip_segment(last)
+        {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    if parts.len() > 1 && PREFIX.contains(&parts[0].to_ascii_lowercase().as_str()) {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        name.trim().to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Remark. Empty template: selected outbound name when outbound variants
+/// are emitted, else inbound name alone. {outbound} renders the
 /// attachment's selected/first outbound name.
 fn remark_for(
     state: &State,
@@ -101,11 +162,16 @@ fn remark_for(
     inbound: &Inbound,
     outbound: Option<&Outbound>,
     variant_count: usize,
+    has_variants: bool,
 ) -> String {
     let outbound_name = outbound.map(|o| o.name.as_str()).unwrap_or("Direct");
     let template = state.settings.remark_template.trim();
     if template.is_empty() {
-        return inbound.name.clone();
+        return clean_config_name(if has_variants && outbound.is_some() {
+            outbound_name
+        } else {
+            &inbound.name
+        });
     }
     let remark = template
         .replace("{user}", &user.name)
@@ -117,7 +183,7 @@ fn remark_for(
         remark
     };
     let _ = variant_count;
-    remark
+    clean_config_name(&remark)
 }
 
 fn query(pairs: &[(&str, String)]) -> String {
@@ -170,13 +236,9 @@ fn build_link(
     } else {
         link_sni(state, inbound, &host)
     };
-    let base_remark = remark_override
-        .unwrap_or_else(|| remark_for(state, user, inbound, outbound, variant_count));
-    let remark = if is_cf {
-        format!("{} · CF", base_remark)
-    } else {
-        base_remark
-    };
+    // CF twin carries the identical clean name (no "· CF" suffix).
+    let remark = remark_override
+        .unwrap_or_else(|| remark_for(state, user, inbound, outbound, variant_count, false));
     let _ = outbound;
     let tag = match (variant_path, outbound) {
         (Some(_), Some(o)) if is_cf => {
@@ -771,13 +833,15 @@ pub fn user_links_cf(state: &State, user: &User, cf_hostname: Option<&str>) -> V
             continue;
         }
         let selected = routing.selected_outbound();
-        let base_remark = remark_for(state, user, inbound, selected, 1);
-        let link = build_link(state, user, inbound, None, selected, 1, None, None);
+        let has_variants = inbound.has_path_variants()
+            && members.iter().any(|m| inbound.variant_path(&m.id).is_some());
+        let base_remark = remark_for(state, user, inbound, selected, 1, has_variants);
+        let link = build_link(state, user, inbound, None, selected, 1, None, Some(base_remark.clone()));
         if !link.url.is_empty() {
             links.push(link);
         }
         if let (Some(host), true) = (cf, inbound.has_path_variants()) {
-            let cf_link = build_link(state, user, inbound, Some(host), selected, 1, None, None);
+            let cf_link = build_link(state, user, inbound, Some(host), selected, 1, None, Some(base_remark.clone()));
             if !cf_link.url.is_empty() {
                 links.push(cf_link);
             }
@@ -789,11 +853,11 @@ pub fn user_links_cf(state: &State, user: &User, cf_hostname: Option<&str>) -> V
                     continue;
                 };
                 let remark = if state.settings.remark_template.trim().is_empty() {
-                    format!("{} · {}", inbound.name, member.name)
+                    clean_config_name(&member.name)
                 } else {
-                    let r = remark_for(state, user, inbound, Some(member), members.len());
+                    let r = remark_for(state, user, inbound, Some(member), members.len(), true);
                     if r == base_remark {
-                        format!("{} · {}", r, member.name)
+                        clean_config_name(&member.name)
                     } else {
                         r
                     }
@@ -894,13 +958,45 @@ pub fn render_cf(state: &State, user: &User, format: &str, cf_hostname: Option<&
         "clash" => {
             let links: Vec<&Link> =
                 links.iter().filter(|l| !l.clash.is_empty()).collect();
+            // Clash proxy names must be unique: identical clean names
+            // (direct + CF twin) get a superscript number here only.
+            let mut totals: Vec<(&str, usize)> = Vec::new();
+            for l in &links {
+                match totals.iter_mut().find(|(n, _)| *n == l.remark.as_str()) {
+                    Some(e) => e.1 += 1,
+                    None => totals.push((l.remark.as_str(), 1)),
+                }
+            }
+            let mut seen: Vec<(&str, usize)> = Vec::new();
+            let names: Vec<String> = links
+                .iter()
+                .map(|l| {
+                    let total = totals.iter().find(|(n, _)| *n == l.remark.as_str()).unwrap().1;
+                    if total < 2 {
+                        return l.remark.clone();
+                    }
+                    let idx = match seen.iter_mut().find(|(n, _)| *n == l.remark.as_str()) {
+                        Some(e) => { e.1 += 1; e.1 }
+                        None => { seen.push((l.remark.as_str(), 1)); 1 }
+                    };
+                    format!("{}{}", l.remark, superscript_number(idx))
+                })
+                .collect();
             let mut out = String::from("proxies:\n");
-            for link in &links {
-                out.push_str(&link.clash);
+            for (link, name) in links.iter().zip(names.iter()) {
+                if name == &link.remark {
+                    out.push_str(&link.clash);
+                } else {
+                    out.push_str(&link.clash.replacen(
+                        &format!("- name: {}", yaml_str(&link.remark)),
+                        &format!("- name: {}", yaml_str(name)),
+                        1,
+                    ));
+                }
             }
             out.push_str("proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n");
-            for link in &links {
-                out.push_str(&format!("      - {}\n", yaml_str(&link.remark)));
+            for name in &names {
+                out.push_str(&format!("      - {}\n", yaml_str(name)));
             }
             out.push_str("rules:\n  - MATCH,PROXY\n");
             out
@@ -1071,7 +1167,9 @@ mod tests {
         let links = user_links_cf(&st, &user, Some("abc.trycloudflare.com"));
         // 2 base + 2 CF (both ws).
         assert_eq!(links.len(), 4);
-        let cf = links.iter().find(|l| l.remark.ends_with("· CF")).unwrap();
+        let cf = links.iter().find(|l| l.url.contains("@abc.trycloudflare.com:443")).unwrap();
+        // CF twin: identical clean name, no "· CF" suffix.
+        assert_eq!(cf.remark, links[0].remark);
         assert!(cf.url.contains("@abc.trycloudflare.com:443"), "{}", cf.url);
         assert!(!cf.url.contains("pinSHA256"), "{}", cf.url);
         assert!(!cf.url.contains("pcs="), "{}", cf.url);
@@ -1092,7 +1190,7 @@ mod tests {
         // CF vmess variant carries no pinSHA256 field at all.
         let cf_vm = links
             .iter()
-            .find(|l| l.remark.ends_with("· CF") && l.url.starts_with("vmess://"))
+            .filter(|l| l.url.starts_with("vmess://")).nth(1)
             .unwrap();
         let decoded = util::b64_decode(cf_vm.url.trim_start_matches("vmess://")).unwrap();
         let j = J::parse(std::str::from_utf8(&decoded).unwrap()).unwrap();
@@ -1226,8 +1324,9 @@ mod tests {
         // One config + CF twin, both with the user's own UUID.
         let links = user_links_cf(&st, &user, Some("edge.example.com"));
         assert_eq!(links.len(), 2, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
+        // No variant paths stored: base = inbound name alone, CF twin identical.
         assert_eq!(links[0].remark, "WS 🚀");
-        assert_eq!(links[1].remark, "WS 🚀 · CF");
+        assert_eq!(links[1].remark, "WS 🚀");
         for l in &links {
             assert!(l.url.starts_with(&format!("vless://{}@", user.uuid)), "{}", l.url);
             assert_eq!(l.singbox.get_str("uuid"), user.uuid);
@@ -1274,11 +1373,14 @@ mod tests {
         let links = user_links_cf(&st, &user, Some("edge.example.com"));
         // ws: base+CF+2 variants+2 variant CF; vmess same = 12.
         assert_eq!(links.len(), 12, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
-        let var = links.iter().find(|l| l.remark == "WS 🚀 · Socks").unwrap();
+        // Variant = outbound name alone (no inbound prefix); base = selected outbound.
+        assert_eq!(links[0].remark, "Direct");
+        assert_eq!(links[1].remark, "Direct");
+        let var = links.iter().find(|l| l.remark == "Socks" && l.url.contains("pcs=aabbcc")).unwrap();
         assert!(var.url.contains(&user.uuid), "{}", var.url);
         assert!(var.url.contains("pcs=aabbcc"), "{}", var.url);
         assert!(!var.url.contains("path=%2Fws&"), "{}", var.url);
-        let var_cf = links.iter().find(|l| l.remark == "WS 🚀 · Socks · CF").unwrap();
+        let var_cf = links.iter().find(|l| l.remark == "Socks" && l.url.contains("@edge.example.com:443")).unwrap();
         assert!(var_cf.url.contains("@edge.example.com:443"), "{}", var_cf.url);
         assert!(!var_cf.url.contains("pcs="), "{}", var_cf.url);
         assert!(!var_cf.url.contains("allowInsecure"), "{}", var_cf.url);
@@ -1330,19 +1432,19 @@ mod tests {
         let links = user_links_cf(&st, &user, Some("edge.example.com"));
         // xh: base+CF+2 variants+2 variant CF = 6; st: base only.
         assert_eq!(links.len(), 7, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
-        let xh = links.iter().find(|l| l.remark == "XH").unwrap();
+        let xh = links.iter().find(|l| l.remark == "Direct" && l.url.contains("mode=auto")).unwrap();
         assert!(xh.url.contains("type=xhttp"), "{}", xh.url);
         assert!(xh.url.contains("mode=auto"), "{}", xh.url);
         assert!(xh.url.contains("pcs=aabbcc"), "{}", xh.url);
         assert!(xh.url.contains(&user.uuid), "{}", xh.url);
         assert!(matches!(xh.singbox, J::Null));
         assert!(xh.clash.contains("network: xhttp"), "{}", xh.clash);
-        let xh_cf = links.iter().find(|l| l.remark == "XH · CF").unwrap();
+        let xh_cf = links.iter().find(|l| l.remark == "Direct" && l.url.contains("mode=stream-up") && l.url.contains("path=%2Fxh")).unwrap();
         assert!(xh_cf.url.contains("@edge.example.com:443"), "{}", xh_cf.url);
         assert!(xh_cf.url.contains("mode=stream-up"), "{}", xh_cf.url);
         assert!(!xh_cf.url.contains("pcs="), "{}", xh_cf.url);
         assert!(!xh_cf.url.contains("allowInsecure"), "{}", xh_cf.url);
-        let var = links.iter().find(|l| l.remark == "XH · Socks").unwrap();
+        let var = links.iter().find(|l| l.remark == "Socks" && l.url.contains("type=xhttp")).unwrap();
         assert!(var.url.contains("type=xhttp"), "{}", var.url);
         assert!(!var.url.contains("path=%2Fxh&"), "{}", var.url);
 
@@ -1360,5 +1462,40 @@ mod tests {
         assert!(tags.contains(&"in-st-tls"), "{:?}", tags);
         assert!(!sb.contains("_shadowtls_companion"));
         assert!(!sb.contains("xhttp"));
+    }
+
+    #[test]
+    fn naming_exact_example_and_clash_dedupe() {
+        // Mahdi's exact example: stored/external name -> clean + superscript.
+        assert_eq!(
+            format!("{}{}", clean_config_name("ws · Protonᵂᴳ 🇸🇬 · CF · 192.200.160.0"), superscript_number(1)),
+            "Protonᵂᴳ 🇸🇬¹"
+        );
+        assert_eq!(superscript_number(12), "¹²");
+        assert_eq!(clean_config_name("ws · Protonᵂᴳ 🇸🇬 · CF"), "Protonᵂᴳ 🇸🇬");
+        // Generated: inbound "ws", outbound Proton… -> variant/base name alone.
+        let (mut st, mut user) = sample();
+        st.settings.remark_template = String::new();
+        st.inbounds.retain(|i| i.id == "ws");
+        st.inbounds[0].name = "ws".into();
+        st.outbounds.push(crate::model::Outbound {
+            id: "proton".into(), name: "Protonᵂᴳ 🇸🇬".into(), kind: "wireguard".into(),
+            ..Default::default()
+        });
+        st.users[0].outbounds = vec!["proton".into()];
+        st.users[0].selected_outbound = "proton".into();
+        user.outbounds = vec!["proton".into()];
+        user.selected_outbound = "proton".into();
+        st.heal_variant_paths();
+        let links = user_links_cf(&st, &user, Some("edge.example.com"));
+        assert_eq!(links.len(), 4);
+        assert!(links.iter().all(|l| l.remark == "Protonᵂᴳ 🇸🇬"), "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
+        // Plain keeps identical names; clash dedupes with superscripts.
+        let clash = render_cf(&st, &user, "clash", Some("edge.example.com"));
+        for n in ["Protonᵂᴳ 🇸🇬¹", "Protonᵂᴳ 🇸🇬²", "Protonᵂᴳ 🇸🇬³", "Protonᵂᴳ 🇸🇬⁴"] {
+            assert!(clash.contains(&format!("- name: \"{}\"", n)), "{}", clash);
+        }
+        let plain = render_cf(&st, &user, "plain", Some("edge.example.com"));
+        assert!(!plain.contains("· CF") && !plain.contains("ws%20"), "{}", plain);
     }
 }

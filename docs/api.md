@@ -254,9 +254,13 @@ inbound directly carries:
 | `sub-settings get\|set` | `host`, `port`, `sni`, `fingerprint`, `flow`, `remark_template`, `format` |
 
 Remark template placeholders: `{user}`, `{outbound}`, `{inbound}`; empty
-template names each config by inbound name; `{outbound}` renders the selected member. When cloudflared is running with a
-hostname, WS inbounds gain an extra `· CF` variant link (host:443 via the
-Cloudflare edge). HTTP: `GET /sub/<token>`.
+template names a variant by its outbound name alone and the base by the
+selected outbound (inbound name alone when no outbound variants are
+emitted) — no inbound prefix, no `· CF` suffix (0.3.1); `{outbound}`
+renders the selected member. When cloudflared is running with a
+hostname, WS inbounds gain an extra CF variant link with the identical
+clean name (host:443 via the Cloudflare edge); clash dedupes identical
+names with a superscript number (¹²³). HTTP: `GET /sub/<token>`.
 
 ### DNS tunnels
 
