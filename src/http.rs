@@ -48,6 +48,7 @@ pub fn serve(port: i64) -> Result<J, String> {
         let st = st.clone();
         std::thread::spawn(move || {
             let _ = services::sync_mtproto(&st);
+            let _ = services::sync_wsfront(&st);
             if st.cloudflared.enabled && !services::is_running("cloudflared") {
                 let _ = services::start_cloudflared(&st);
             }

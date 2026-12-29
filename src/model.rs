@@ -44,6 +44,16 @@ pub fn valid_front_domain(s: &str, banned: &[&str]) -> bool {
         && !banned.iter().any(|b| !b.is_empty() && s.eq_ignore_ascii_case(b.trim()))
 }
 
+/// Random per-outbound WS variant path: `/` + 8..64 URL-safe chars.
+pub fn valid_variant_path(p: &str) -> bool {
+    p.len() >= 9
+        && p.len() <= 65
+        && p.starts_with('/')
+        && p[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 /// Fake-TLS MTProto secret: `ee` + 32 hex (16 random bytes) + hex(domain).
 pub fn mtproto_secret_for(domain: &str, rand32hex: &str) -> String {
     let domain_hex: String = domain.bytes().map(|b| format!("{:02x}", b)).collect();
@@ -219,6 +229,20 @@ impl Inbound {
     }
     pub fn is_ws(&self) -> bool {
         matches!(self.protocol.as_str(), "vless-ws" | "vmess-ws")
+    }
+    /// Stored random WS path for one outbound variant
+    /// (extra.variant_paths[outbound_id]); None until sync generates it.
+    pub fn variant_path(&self, outbound_id: &str) -> Option<String> {
+        let p = self
+            .extra
+            .get("variant_paths")
+            .map(|v| v.get_str(outbound_id).to_string())
+            .unwrap_or_default();
+        if valid_variant_path(&p) && p != self.path {
+            Some(p)
+        } else {
+            None
+        }
     }
     pub fn to_json(&self) -> J {
         obj(vec![
@@ -849,6 +873,54 @@ impl State {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Generate/prune stored random WS variant paths
+    /// (extra.variant_paths[outbound_id] = "/<random>"). One stable path
+    /// per (WS inbound, outbound) for every outbound that is a member of
+    /// any group; generated once, kept across syncs, pruned when the
+    /// outbound leaves every group or is deleted (re-adding regenerates).
+    /// Called from singbox::prepare (sync) only, so paths are persisted
+    /// before any sub link can carry them.
+    pub fn heal_variant_paths(&mut self) {
+        let mut desired: Vec<String> = Vec::new();
+        for g in &self.groups {
+            for m in &g.members {
+                if let Some(o) = self.find_outbound(m) {
+                    if !desired.contains(&o.id) {
+                        desired.push(o.id.clone());
+                    }
+                }
+            }
+        }
+        for i in &mut self.inbounds {
+            if !i.is_ws() {
+                if i.extra.get("variant_paths").is_some() {
+                    i.extra.set("variant_paths", J::Obj(Vec::new()));
+                }
+                continue;
+            }
+            let base = if i.path.is_empty() { "/".to_string() } else { i.path.clone() };
+            let existing = i.extra.get("variant_paths").cloned().unwrap_or(J::Obj(Vec::new()));
+            let mut pairs: Vec<(String, J)> = Vec::new();
+            let mut used: Vec<String> = vec![base];
+            for oid in &desired {
+                let cur = existing.get_str(oid).to_string();
+                let path = if valid_variant_path(&cur) && !used.contains(&cur) {
+                    cur
+                } else {
+                    loop {
+                        let cand = format!("/{}", util::rand_hex(8));
+                        if !used.contains(&cand) {
+                            break cand;
+                        }
+                    }
+                };
+                used.push(path.clone());
+                pairs.push((oid.clone(), s(&path)));
+            }
+            i.extra.set("variant_paths", J::Obj(pairs));
         }
     }
 

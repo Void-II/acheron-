@@ -21,6 +21,14 @@
 //! - Each active user appears once per inbound with their own UUID.
 //!   Route rules send auth_user (user name) to their effective group
 //!   (selector selected / urltest / fallback); route.final is `block`.
+//! - WS outbound variants: a WS inbound whose users have attached
+//!   outbounds gets one extra loopback sing-box inbound per outbound
+//!   (random stored path, same user UUIDs, route auth_user -> exactly
+//!   that outbound). The public WS port is then owned by an Xray front
+//!   (services::sync_wsfront): VLESS/VMess TCP+TLS, ALPN http/1.1,
+//!   path fallbacks demux base + variant paths to the loopback
+//!   inbounds; unknown paths are rejected (fail-closed). Base path
+//!   keeps group-selected routing. gRPC/Reality get no variants.
 //! - Fail-closed: a group with no enabled members, and any outbound whose
 //!   config is missing/invalid, is emitted as a `block` outbound under its
 //!   normal tag so route rules still resolve and traffic is dropped
@@ -49,6 +57,191 @@ pub fn outbound_tag(id: &str) -> String {
 }
 pub fn group_tag(id: &str) -> String {
     format!("grp-{}", id)
+}
+pub fn variant_tag(inbound_id: &str, outbound_id: &str) -> String {
+    format!("in-{}-v-{}", inbound_id, util::slug(outbound_id))
+}
+
+/// One per-outbound WS variant: random path -> loopback sing-box
+/// inbound routing allowed users to exactly this outbound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WsVariant {
+    pub outbound_id: String,
+    pub path: String,
+    pub loopback_port: u16,
+    pub allowed_users: Vec<String>,
+}
+
+/// A WS inbound fronted by Xray path demux (base + variants loopback).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WsFront {
+    pub inbound_id: String,
+    pub base_loopback_port: u16,
+    pub variants: Vec<WsVariant>,
+}
+
+/// Plan WS fronts from state. A variant exists only when its random
+/// path is stored (sync ran) and at least one active user's effective
+/// group contains the outbound. Loopback ports are deterministic
+/// (19400+, skipping reserved/inbound/helper ports).
+pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
+    let mut reserved: Vec<u16> = state.inbounds.iter().map(|i| i.port).collect();
+    reserved.extend(state.known_reserved_ports().iter().map(|(p, _)| *p));
+    reserved.push(CLASH_API_PORT);
+    let mut next: u32 = 19400;
+    let mut alloc = |reserved: &Vec<u16>| -> u16 {
+        loop {
+            let p = next as u16;
+            next += 1;
+            if next > 19999 {
+                return 0;
+            }
+            if !reserved.contains(&p) {
+                return p;
+            }
+        }
+    };
+    let mut fronts = Vec::new();
+    for inbound in state.inbounds.iter().filter(|i| i.enabled && i.is_ws()) {
+        // Union of attached outbounds across active users, stable order.
+        let mut member_ids: Vec<String> = Vec::new();
+        for user in state.users.iter().filter(|u| u.active()) {
+            if let Some(group) = state.effective_group(user, inbound) {
+                for o in state.group_members(group) {
+                    if !member_ids.contains(&o.id) {
+                        member_ids.push(o.id.clone());
+                    }
+                }
+            }
+        }
+        let mut variants = Vec::new();
+        for oid in &member_ids {
+            let Some(path) = inbound.variant_path(oid) else { continue };
+            let allowed_users: Vec<String> = state
+                .users
+                .iter()
+                .filter(|u| u.active())
+                .filter(|u| {
+                    state
+                        .effective_group(u, inbound)
+                        .map(|g| state.group_members(g).iter().any(|o| &o.id == oid))
+                        .unwrap_or(false)
+                })
+                .map(|u| u.name.clone())
+                .collect();
+            if allowed_users.is_empty() {
+                continue;
+            }
+            let port = alloc(&reserved);
+            if port == 0 {
+                continue;
+            }
+            reserved.push(port);
+            variants.push(WsVariant {
+                outbound_id: oid.clone(),
+                path,
+                loopback_port: port,
+                allowed_users,
+            });
+        }
+        if variants.is_empty() {
+            continue;
+        }
+        let base_port = alloc(&reserved);
+        if base_port == 0 {
+            continue;
+        }
+        reserved.push(base_port);
+        fronts.push(WsFront {
+            inbound_id: inbound.id.clone(),
+            base_loopback_port: base_port,
+            variants,
+        });
+    }
+    fronts
+}
+
+pub fn wsfront_needed(state: &State) -> bool {
+    !ws_front_plan(state).is_empty()
+}
+
+/// Xray front config: one VLESS/VMess TCP+TLS inbound per fronted WS
+/// inbound, ALPN http/1.1, path fallbacks to loopback sing-box WS
+/// inbounds. Unknown path has no fallback and is rejected. None when
+/// no front is needed. Cert files are the inbound's own (pcs pin and
+/// cloudflared No-TLS-Verify keep working unchanged).
+pub fn wsfront_config(state: &State) -> Option<J> {
+    let fronts = ws_front_plan(state);
+    if fronts.is_empty() {
+        return None;
+    }
+    let mut inbounds: Vec<J> = Vec::new();
+    for front in &fronts {
+        let inbound = state.find_inbound(&front.inbound_id)?;
+        let base_path = if inbound.path.is_empty() { "/".to_string() } else { inbound.path.clone() };
+        let mut fallbacks: Vec<J> = vec![obj(vec![
+            ("path", s(&base_path)),
+            ("dest", n(front.base_loopback_port as i64)),
+            ("xver", n(0)),
+        ])];
+        for v in &front.variants {
+            fallbacks.push(obj(vec![
+                ("path", s(&v.path)),
+                ("dest", n(v.loopback_port as i64)),
+                ("xver", n(0)),
+            ]));
+        }
+        let protocol = if inbound.protocol == "vmess-ws" { "vmess" } else { "vless" };
+        // Dummy client: valid paths fall back before auth; anything
+        // else must fail auth, never reach an outbound.
+        let mut settings: Vec<(&str, J)> = vec![
+            (
+                "clients",
+                arr(vec![obj(vec![
+                    ("id", s("00000000-0000-4000-8000-000000000000")),
+                    ("alterId", n(0)),
+                ])]),
+            ),
+            ("fallbacks", arr(fallbacks)),
+        ];
+        if protocol == "vless" {
+            settings.push(("decryption", s("none")));
+        }
+        inbounds.push(obj(vec![
+            ("listen", s("0.0.0.0")),
+            ("port", n(inbound.port as i64)),
+            ("protocol", s(protocol)),
+            ("settings", obj(settings)),
+            (
+                "streamSettings",
+                obj(vec![
+                    ("network", s("tcp")),
+                    ("security", s("tls")),
+                    (
+                        "tlsSettings",
+                        obj(vec![
+                            ("alpn", arr(vec![s("http/1.1")])),
+                            (
+                                "certificates",
+                                arr(vec![obj(vec![
+                                    (
+                                        "certificateFile",
+                                        s(&cert_path(&inbound.id).to_string_lossy()),
+                                    ),
+                                    ("keyFile", s(&key_path(&inbound.id).to_string_lossy())),
+                                ])]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+    Some(obj(vec![
+        ("log", obj(vec![("loglevel", s("warning"))])),
+        ("inbounds", arr(inbounds)),
+        ("outbounds", arr(vec![obj(vec![("protocol", s("freedom"))])])),
+    ]))
 }
 
 pub fn config_path() -> PathBuf {
@@ -194,6 +387,8 @@ pub fn prepare(state: &mut State) -> Vec<String> {
     let _ = util::ensure_dirs();
     // Reality SNI / MTProto secret self-heal on every sync.
     state.heal_inbounds();
+    // Random WS variant paths: generate/prune + persist with the sync.
+    state.heal_variant_paths();
 
     for idx in 0..state.inbounds.len() {
         if !state.inbounds[idx].enabled {
@@ -404,8 +599,18 @@ pub fn config_warnings(state: &State) -> Vec<String> {
 /// Inbound user entries: one per active user, own UUID. Group with
 /// no enabled members => no entry (fail-closed).
 fn users_json(state: &State, inbound: &Inbound) -> Vec<J> {
+    users_json_filtered(state, inbound, None)
+}
+
+/// `allowed` restricts to those user names (WS variant inbounds).
+fn users_json_filtered(state: &State, inbound: &Inbound, allowed: Option<&[String]>) -> Vec<J> {
     let mut out = Vec::new();
-    for u in state.users.iter().filter(|u| u.active()) {
+    for u in state
+        .users
+        .iter()
+        .filter(|u| u.active())
+        .filter(|u| allowed.map(|a| a.contains(&u.name)).unwrap_or(true))
+    {
         if let Some(group) = state.effective_group(u, inbound) {
             if state.group_members(group).is_empty() {
                 continue;
@@ -555,6 +760,31 @@ fn inbound_json(state: &State, inbound: &Inbound) -> J {
         }
     }
     obj(pairs)
+}
+
+/// Plain-HTTP loopback WS inbound behind the Xray front (base or
+/// variant). TLS is terminated by the front with the inbound's cert.
+fn ws_loopback_json(
+    state: &State,
+    inbound: &Inbound,
+    tag: &str,
+    port: u16,
+    path: &str,
+    allowed: Option<&[String]>,
+) -> J {
+    let typ = if inbound.protocol == "vmess-ws" { "vmess" } else { "vless" };
+    let mut transport: Vec<(&str, J)> = vec![("type", s("ws")), ("path", s(path))];
+    if !inbound.host.is_empty() {
+        transport.push(("headers", obj(vec![("Host", s(&inbound.host))])));
+    }
+    obj(vec![
+        ("type", s(typ)),
+        ("tag", s(tag)),
+        ("listen", s("127.0.0.1")),
+        ("listen_port", n(port as i64)),
+        ("users", arr(users_json_filtered(state, inbound, allowed))),
+        ("transport", obj(transport)),
+    ])
 }
 
 struct WgPeer {
@@ -852,12 +1082,40 @@ fn group_json(state: &State, group: &crate::model::Group) -> J {
 
 pub fn generate(state: &State) -> J {
     // MTProto runs as an mtg sidecar (services.rs), never in sing-box.
-    let inbounds: Vec<J> = state
-        .inbounds
-        .iter()
-        .filter(|i| i.enabled && !i.is_mtproto())
-        .map(|i| inbound_json(state, i))
-        .collect();
+    // Fronted WS inbounds move to loopback (base + per-outbound
+    // variants); the Xray front owns their public port.
+    let fronts = ws_front_plan(state);
+    let mut inbounds: Vec<J> = Vec::new();
+    for inbound in state.inbounds.iter().filter(|i| i.enabled && !i.is_mtproto()) {
+        match fronts.iter().find(|f| f.inbound_id == inbound.id) {
+            Some(front) => {
+                let base_path = if inbound.path.is_empty() {
+                    "/".to_string()
+                } else {
+                    inbound.path.clone()
+                };
+                inbounds.push(ws_loopback_json(
+                    state,
+                    inbound,
+                    &inbound_tag(&inbound.id),
+                    front.base_loopback_port,
+                    &base_path,
+                    None,
+                ));
+                for v in &front.variants {
+                    inbounds.push(ws_loopback_json(
+                        state,
+                        inbound,
+                        &variant_tag(&inbound.id, &v.outbound_id),
+                        v.loopback_port,
+                        &v.path,
+                        Some(&v.allowed_users),
+                    ));
+                }
+            }
+            None => inbounds.push(inbound_json(state, inbound)),
+        }
+    }
 
     let mut outbounds: Vec<J> = Vec::new();
     let mut endpoints: Vec<J> = Vec::new();
@@ -897,6 +1155,22 @@ pub fn generate(state: &State) -> J {
                 ("inbound", arr(vec![s(&inbound_tag(&inbound.id))])),
                 ("auth_user", arr(names.iter().map(|nm| s(nm)).collect())),
                 ("outbound", s(&tag)),
+            ]));
+        }
+    }
+    // WS variant inbounds: allowed users -> exactly that outbound.
+    for front in &fronts {
+        for v in &front.variants {
+            rules.push(obj(vec![
+                (
+                    "inbound",
+                    arr(vec![s(&variant_tag(&front.inbound_id, &v.outbound_id))]),
+                ),
+                (
+                    "auth_user",
+                    arr(v.allowed_users.iter().map(|nm| s(nm)).collect()),
+                ),
+                ("outbound", s(&outbound_tag(&v.outbound_id))),
             ]));
         }
     }
@@ -1201,5 +1475,61 @@ mod tests {
             util::sha256_hex(b"fake-der")
         );
         assert_eq!(fingerprint_colon("abcd"), "AB:CD");
+    }
+    #[test]
+    fn ws_variant_plan_generate_and_front() {
+        let mut st = State::default_state();
+        st.users.push(User {
+            id: "u1".into(), name: "x".into(),
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            ..User::default()
+        });
+        st.inbounds.push(Inbound {
+            id: "ws".into(), name: "ws".into(), protocol: "vless-ws".into(),
+            port: 25571, path: "/ws".into(), ..Inbound::default()
+        });
+        st.outbounds.push(Outbound {
+            id: "socks1".into(), name: "Socks".into(), kind: "socks".into(),
+            host: "127.0.0.1".into(), port: 1080, ..Outbound::default()
+        });
+        st.groups[0].members = vec!["direct".into(), "socks1".into()];
+        st.groups[0].selected = "direct".into();
+        // No stored paths yet: no front, public TLS inbound as before.
+        assert!(ws_front_plan(&st).is_empty());
+        st.heal_variant_paths();
+        let p_direct = st.inbounds[0].variant_path("direct").unwrap();
+        let p_socks = st.inbounds[0].variant_path("socks1").unwrap();
+        assert_ne!(p_direct, p_socks);
+        assert_ne!(p_direct, "/ws");
+        // Stable across re-heal; pruned when member removed.
+        st.heal_variant_paths();
+        assert_eq!(st.inbounds[0].variant_path("socks1").unwrap(), p_socks);
+        let plan = ws_front_plan(&st);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].variants.len(), 2);
+        let cfg = generate(&st);
+        let inbounds = cfg.get_arr("inbounds");
+        assert_eq!(inbounds.len(), 3);
+        // Base + variants loopback plain WS, same UUID everywhere.
+        for ib in inbounds {
+            assert_eq!(ib.get_str("listen"), "127.0.0.1");
+            assert!(ib.get("tls").is_none());
+            assert_eq!(ib.get_arr("users")[0].get_str("uuid"), st.users[0].uuid);
+        }
+        let rules = cfg.get("route").unwrap().get_arr("rules");
+        let var_rule = rules.iter().find(|r| {
+            r.get_arr("inbound").iter().any(|i| i.as_str() == "in-ws-v-socks1")
+        }).unwrap();
+        assert_eq!(var_rule.get_str("outbound"), "out-socks1");
+        // Xray front: public port, fallbacks base+variants, alpn http/1.1.
+        let front = wsfront_config(&st).unwrap();
+        let fb = front.get_arr("inbounds")[0].get("settings").unwrap().get_arr("fallbacks");
+        assert_eq!(fb.len(), 3);
+        assert!(fb.iter().any(|f| f.get_str("path") == p_socks));
+        assert_eq!(front.get_arr("inbounds")[0].get_i64("port"), 25571);
+        // Remove member -> path pruned -> regenerated on re-add.
+        st.groups[0].members = vec!["direct".into()];
+        st.heal_variant_paths();
+        assert!(st.inbounds[0].variant_path("socks1").is_none());
     }
 }

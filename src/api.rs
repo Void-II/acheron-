@@ -201,6 +201,7 @@ fn finish(st: &State, mut result: J) -> R {
     // Enabled cloudflared: upgrade an older-than-pin managed binary
     // (and restart the tunnel on it) as part of every sync.
     set(&mut result, "cloudflared", services::sync_cloudflared(&healed));
+    set(&mut result, "wsfront", services::sync_wsfront(&healed));
     Ok(result)
 }
 fn save_only(st: &State) -> Result<(), ApiErr> {
@@ -490,6 +491,7 @@ pub fn dispatch(words: &[String], p: &J) -> R {
                 ("sync", singbox::sync(&st)),
                 ("mtproto", services::sync_mtproto(&state::load())),
                 ("cloudflared", services::sync_cloudflared(&state::load())),
+                ("wsfront", services::sync_wsfront(&state::load())),
             ]);
             if p.get_bool("show_config") || p.get_bool("show-config") {
                 set(&mut r, "config", singbox::generate(&st));
@@ -1327,7 +1329,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.2.2 — CLI/API-only server panel (sing-box core)
+acheron 0.2.3 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output
@@ -1340,7 +1342,7 @@ Commands:
         [--traffic-limit-bytes N] [--outbound-group G] [--enabled true|false]
         [--rotate-token] [--rotate-uuid] [--secrets]
         attach outbounds: --json '{\"outbounds\":[\"direct\",\"socks1\"]}'
-        (dedicated user-<id> group; one config per inbound, same UUID)
+        (dedicated user-<id> group; WS sub: base + one random-path config per outbound, same UUID)
   inbounds list|get|create|edit|remove|enable|disable [id]
         [--name N] [--protocol P] [--port N] [--sni S] [--path /ws]
         [--service-name S] [--host H] [--outbound-group G]

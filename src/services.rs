@@ -105,6 +105,123 @@ pub fn stop_singbox() -> Result<J, String> {
     helpers::stop_key("singbox")
 }
 
+// --------------------------------------------------------------- wsfront
+//
+// Xray path-demux front for WS outbound variants (see singbox.rs).
+// Owns the public WS port(s) when variants exist; sing-box WS
+// inbounds move to loopback. Reconciled on every sync like MTProto.
+
+pub fn wsfront_config_path() -> PathBuf {
+    util::home_dir().join("etc").join("xray-wsfront.json")
+}
+
+pub fn wsfront_status(state: &State) -> J {
+    let pid = read_pid("wsfront").unwrap_or(0);
+    obj(vec![
+        ("name", s("wsfront")),
+        ("needed", b(crate::singbox::wsfront_needed(state))),
+        ("running", b(helpers::pid_alive(pid))),
+        ("pid", n(pid)),
+    ])
+}
+
+pub fn start_wsfront(state: &State) -> Result<J, String> {
+    let Some(config) = crate::singbox::wsfront_config(state) else {
+        return Ok(wsfront_status(state));
+    };
+    let text = config.pretty();
+    let cfg_path = wsfront_config_path();
+    let running = helpers::is_running("wsfront");
+    let on_disk = fs::read_to_string(&cfg_path).unwrap_or_default();
+    if running && on_disk == text {
+        return Ok(wsfront_status(state));
+    }
+    let bin = helpers::ensure_helper("xray").map_err(|e| {
+        format!("wsfront: xray helper download failed (WS variants unavailable): {}", e)
+    })?;
+    let _ = util::ensure_dirs();
+    if let Some(parent) = cfg_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&cfg_path, &text).map_err(|e| format!("write {}: {}", cfg_path.display(), e))?;
+    let check = std::process::Command::new(&bin)
+        .args(["run", "-test", "-c"])
+        .arg(&cfg_path)
+        .output()
+        .map_err(|e| format!("run xray check: {}", e))?;
+    if !check.status.success() {
+        return Err(format!(
+            "wsfront xray config check failed, not starting: {}",
+            String::from_utf8_lossy(&check.stderr).trim()
+        ));
+    }
+    if running {
+        let _ = helpers::stop_key("wsfront");
+    }
+    // Sing-box must reload its loopback WS config and free the public
+    // WS port before the front can bind it (first transition).
+    if helpers::is_running("singbox") {
+        let _ = stop_singbox();
+        start_singbox()?;
+    }
+    let pid = helpers::spawn_detached(
+        "wsfront",
+        &bin,
+        &["run".into(), "-c".into(), cfg_path.display().to_string()],
+        &[],
+    )
+    .map_err(|e| format!("wsfront: {}", e))?;
+    let mut st = wsfront_status(state);
+    if let J::Obj(pairs) = &mut st {
+        pairs.push(("started_pid".into(), n(pid)));
+    }
+    Ok(st)
+}
+
+pub fn stop_wsfront() -> Result<J, String> {
+    helpers::stop_key("wsfront")
+}
+
+/// Reconcile the front with state: needed => run (restart on config
+/// change), not needed => stop and hand the public WS port back to
+/// sing-box (restart it if it was running behind the front).
+pub fn sync_wsfront(state: &State) -> J {
+    if let Err(e) = state.validate() {
+        return obj(vec![("ok", b(false)), ("error", s(&e))]);
+    }
+    if crate::singbox::wsfront_needed(state) {
+        return match start_wsfront(state) {
+            Ok(j) => j,
+            Err(e) => obj(vec![
+                ("ok", b(false)),
+                ("service", s("wsfront")),
+                ("error", s(&e)),
+            ]),
+        };
+    }
+    let was_running = helpers::is_running("wsfront");
+    let stopped = stop_wsfront();
+    if was_running && helpers::is_running("singbox") {
+        // Sing-box was on loopback WS ports; reload public config.
+        let _ = stop_singbox();
+        if let Err(e) = start_singbox() {
+            return obj(vec![
+                ("ok", b(false)),
+                ("service", s("wsfront")),
+                ("error", s(&format!("sing-box restart after wsfront stop: {}", e))),
+            ]);
+        }
+    }
+    match stopped {
+        Ok(_) => wsfront_status(state),
+        Err(e) => obj(vec![
+            ("ok", b(false)),
+            ("service", s("wsfront")),
+            ("error", s(&e)),
+        ]),
+    }
+}
+
 // -------------------------------------------------------------- panel API
 
 pub fn start_panel_api(state: &State) -> Result<J, String> {
@@ -599,6 +716,7 @@ pub fn services_status(state: &State) -> J {
         service_status_entry("singbox"),
         service_status_entry("panel-api"),
         service_status_entry("cloudflared"),
+        wsfront_status(state),
     ];
     for t in &state.dns_tunnels {
         list.push(service_status_entry(&dns::key(t)));
@@ -615,6 +733,7 @@ pub fn services_status(state: &State) -> J {
         ("ok", b(true)),
         ("services", arr(list)),
         ("cloudflared", cloudflared_status(state)),
+        ("wsfront", wsfront_status(state)),
         (
             "mtproto",
             arr(state
@@ -639,6 +758,7 @@ pub fn start_service(state: &State, name: &str) -> Result<J, String> {
         "singbox" | "sing-box" => start_singbox(),
         "panel-api" | "api" | "panel" => start_panel_api(state),
         "cloudflared" => start_cloudflared(state),
+        "wsfront" => start_wsfront(state),
         "mtproto" => Ok(sync_mtproto(state)),
         _ => {
             if let Some(id) = name.strip_prefix("mtproto:") {
@@ -664,7 +784,7 @@ pub fn start_service(state: &State, name: &str) -> Result<J, String> {
                 helpers::start_helper_result(state, ob)
             } else {
                 Err(format!(
-                    "unknown service '{}' (singbox|panel-api|cloudflared|mtproto[:<id>]|dns:<id>|helper:<outbound-id>)",
+                    "unknown service '{}' (singbox|panel-api|cloudflared|wsfront|mtproto[:<id>]|dns:<id>|helper:<outbound-id>)",
                     name
                 ))
             }
@@ -677,6 +797,7 @@ pub fn stop_service(state: &State, name: &str) -> Result<J, String> {
         "singbox" | "sing-box" => stop_singbox(),
         "panel-api" | "api" | "panel" => stop_panel_api(),
         "cloudflared" => stop_cloudflared(),
+        "wsfront" => stop_wsfront(),
         "mtproto" => {
             let mut results = Vec::new();
             for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
@@ -742,6 +863,7 @@ pub fn nuclear_stop(state: &State) -> J {
             push_result(&mut results, &ob.id.clone(), helpers::stop_helper_result(ob));
         }
     }
+    push_result(&mut results, "wsfront", stop_wsfront());
     push_result(&mut results, "singbox", stop_singbox());
     obj(vec![
         ("ok", b(true)),
@@ -757,6 +879,7 @@ pub fn nuclear_stop(state: &State) -> J {
 pub fn nuclear_start(state: &State) -> J {
     let mut results = Vec::new();
     push_result(&mut results, "singbox", start_singbox());
+    results.push(sync_wsfront(state));
     for ob in &state.outbounds {
         if ob.enabled && helpers::is_helper_kind(&ob.kind) {
             push_result(&mut results, &ob.id.clone(), helpers::start_helper_result(state, ob));

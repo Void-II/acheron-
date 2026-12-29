@@ -1,4 +1,4 @@
-# Acheron API reference (v0.2.2)
+# Acheron API reference (v0.2.3)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -50,8 +50,8 @@ panels should use `acheron api …` or HTTP.
 | `status` / `health` / `version` | version, counts, service states, helper presence |
 | `sync` | regenerate + verify sing-box config, returns sync report |
 | `logs [service] [--lines N]` | tail `logs/<service>.log` (default panel-api/singbox) |
-| `services [status]` | singbox, panel-api, cloudflared, dns, helpers |
-| `services start\|stop\|restart <name>` | `singbox\|panel-api\|cloudflared\|dns:<id>\|helper:<outbound-id>` |
+| `services [status]` | singbox, panel-api, cloudflared, wsfront, dns, helpers |
+| `services start\|stop\|restart <name>` | `singbox\|panel-api\|cloudflared\|wsfront\|mtproto[:<id>]\|dns:<id>\|helper:<outbound-id>` |
 | `services nuclear-stop` | stop cloudflared, DNS, helpers, sing-box (panel API stays up) |
 | `services nuclear-start` | start sing-box, enabled helpers, enabled DNS, cloudflared if enabled |
 | `update [--check]` | detached self-update / version check (see below) |

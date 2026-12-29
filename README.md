@@ -1,4 +1,4 @@
-# Acheron v0.2.2
+# Acheron v0.2.3
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -23,6 +23,10 @@ hosts where you have SSH + a few ports and nothing else. A separate panel
   instead of leaking direct).
 - **Subscriptions**: base64 / plain / sing-box JSON / Clash, emoji remarks,
   remark template, Cloudflare variants when a cloudflared tunnel is up.
+  WS inbounds also emit one config per attached outbound member — same
+  user UUID, remark `inbound · outbound`, random stored path demuxed by
+  an Xray front (`wsfront` service) to exactly that outbound; base path
+  keeps group-selected routing. Reality/gRPC: base config only.
 - **DNS tunnels**: dnstt / slipstream / vaydns servers with NS-delegation
   docs.
 - **Cloudflared**: quick (`*.trycloudflare.com`) or token/named tunnel
@@ -112,7 +116,7 @@ not — sync never claims verified when it is not.
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.2.2)
+## Honest stubs / limitations (v0.2.3)
 
 - Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
   and cloudflared (2026.12.2, with pinned per-arch SHA-256 from the

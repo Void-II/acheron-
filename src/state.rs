@@ -70,6 +70,7 @@ fn redact(j: &J) -> J {
                         || k.contains("password")
                         || k.contains("token")
                         || k.contains("secret")
+                        || k.contains("variant_paths")
                         || k.contains("wg_config")
                         || k.contains("ovpn")
                         || k.ends_with("_key")
