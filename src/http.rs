@@ -56,6 +56,14 @@ pub fn serve(port: i64) -> Result<J, String> {
             }
         });
     }
+    // Watchdog + usage/enforcement loop: restart dead sidecars
+    // (pidfile desired-state, backoff cap), poll traffic counters,
+    // re-sync when a user crosses expiry/limit. ACH_WATCHDOG_SECS
+    // tunes the tick (default 5).
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(crate::watchdog::tick_secs()));
+        let _ = crate::watchdog::tick();
+    });
     let listener = TcpListener::bind(("0.0.0.0", port as u16))
         .map_err(|e| format!("bind 0.0.0.0:{}: {}", port, e))?;
     println!("acheron api listening on http://0.0.0.0:{}", port);
@@ -152,15 +160,30 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) {
+    respond_extra(stream, status, ctype, body, &[]);
+}
+fn respond_extra(
+    stream: &mut TcpStream,
+    status: u16,
+    ctype: &str,
+    body: &[u8],
+    extra_headers: &[(String, String)],
+) {
     let reason = match status {
         200 => "OK", 400 => "Bad Request", 401 => "Unauthorized",
         404 => "Not Found", 405 => "Method Not Allowed",
         _ => "Error",
     };
-    let head = format!(
+    let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
-         Connection: close\r\nCache-Control: no-store\r\n\r\n",
+         Connection: close\r\nCache-Control: no-store\r\n",
         status, reason, ctype, body.len());
+    for (k, v) in extra_headers {
+        // Header values are ours (numbers / user name); strip CRLF.
+        let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        head.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
@@ -331,10 +354,10 @@ fn handle_sub(stream: &mut TcpStream, req: &Req, raw_token: &str) {
             || u.uuid == token)
         .cloned();
     let user = match user {
-        Some(u) if u.enabled && u.sub_enabled
-            && (u.expiry_unix == 0 || u.expiry_unix > util::now_unix()) => u,
+        Some(u) if u.enabled && u.sub_enabled && !u.expired()
+            && !u.traffic_exceeded() => u,
         _ => {
-            // Same response for unknown/disabled/expired: no oracle.
+            // Same response for unknown/disabled/expired/exhausted.
             respond_json(stream, 404,
                 &err_json("not_found", "subscription not found"));
             return;
@@ -353,7 +376,23 @@ fn handle_sub(stream: &mut TcpStream, req: &Req, raw_token: &str) {
     } else {
         "text/plain; charset=utf-8"
     };
-    respond(stream, 200, ctype, content.as_bytes());
+    respond_extra(
+        stream,
+        200,
+        ctype,
+        content.as_bytes(),
+        &[
+            (
+                "Subscription-Userinfo".to_string(),
+                crate::usage::subscription_userinfo(&user),
+            ),
+            ("Profile-Title".to_string(), user.name.clone()),
+            (
+                "Profile-Update-Interval".to_string(),
+                "12".to_string(),
+            ),
+        ],
+    );
 }
 
 // Keep ApiErr referenced for dispatch error type documentation.

@@ -1,4 +1,4 @@
-# Acheron API reference (v0.2.5)
+# Acheron API reference (v0.3.0)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -12,7 +12,10 @@ For panel integration (e.g. a Vercel panel). Two transports, same commands:
      `{"cmd":"users list", ...}` — `cmd` is the same command string as the
      CLI; remaining fields are the payload (equivalent to `--json`).
    - `GET /sub/<token>` → subscription body for that user's sub token
-     (format from sub-settings; `?format=base64|plain|singbox|clash`).
+     (format from sub-settings; `?format=base64|plain|singbox|clash`),
+     with `Subscription-Userinfo: upload=0; download=<used>;
+     total=<limit>; expire=<expire_at>` and `Profile-Title` headers.
+     Expired/traffic-exhausted users get the same 404 as unknown.
 
 The API token is generated and stored in state on first `serve` and printed
 at startup. The HTTP server is plain HTTP/1.1 (Rust std only, no TLS): bind
@@ -49,7 +52,14 @@ panels should use `acheron api …` or HTTP.
 
 | Command | Notes |
 |---|---|
-| `status` / `health` / `version` | version, counts, service states, helper presence |
+| `status` / `health` / `version` | version, counts, services, helpers, `ports` map, `watchdog` |
+| `bootstrap` (`setup`) | default setup WS+Reality(+MTProto)+user+direct, auto ports, sub ready; idempotent. Payload: `host`, `user_name`, `ws_port`, `reality_port`, `mtproto`, `mtproto_port`, `sni`, `path`, `start` |
+| `ports [list]` | port map: `owned[]` (listening/owner_running/conflict), `listening[]`, `reserved[]`, `suggested[]` |
+| `ports suggest [--count N] [--start N]` | free ports avoiding SSH/panel/inbounds/reserved/listening (try-bind verified) |
+| `ports check <port>` | `{free,listening,bindable,owner,reason}` |
+| `ports reassign <inbound> [--port N\|--force]` | move inbound; conflict = `code:"port_conflict"` naming the owner; no port + free current = unchanged |
+| `watchdog [status]` / `watchdog tick` | restart counters/backoff per service; tick = one pass now |
+| `usage [status]` / `usage sync` | per-user usage + poll clash_api/xray counters (see Traffic) |
 | `sync` | regenerate + verify sing-box config, returns sync report |
 | `logs [service] [--lines N]` | tail `logs/<service>.log` (default panel-api/singbox) |
 | `services [status]` | singbox, panel-api, cloudflared, wsfront, dns, helpers |
@@ -57,15 +67,18 @@ panels should use `acheron api …` or HTTP.
 | `services nuclear-stop` | stop cloudflared, DNS, helpers, sing-box (panel API stays up) |
 | `services nuclear-start` | start sing-box, enabled helpers, enabled DNS, cloudflared if enabled |
 | `update [--check]` | detached self-update / version check (see below) |
-| `backup [--secrets]` | full state JSON (secrets masked unless `--secrets`) |
-| `restore` (`--stdin`/`--json`) | replace state from backup JSON, then validate+sync |
+| `backup [--secrets]` | archive JSON v2 (masked unless `--secrets`) |
+| `backup export [--out path]` | write full archive (secrets+certs+checksum) to a 0600 file; result has path/checksum/counts only, no secrets |
+| `backup verify --file path` | verify version+checksum+state without applying |
+| `restore` (`--stdin`/`--json`/`--file`) | verify checksum (`code:"checksum_mismatch"`), replace state, validate+sync |
 
 ### Users
 
-`users list|get <id>|add|edit <id>|remove <id>`
+`users list|get <id>|add|edit <id>|remove <id>|reset-usage <id>`
 
-Fields: `name`, `uuid` (generated if omitted), `enabled`, `expiry_unix`
-(0 = never), `traffic_limit_bytes` (0 = unlimited), `used_bytes`,
+Fields: `name`, `uuid` (generated if omitted), `enabled`, `expire_at`
+(alias `expiry_unix`, 0 = never), `traffic_limit_bytes` (0 =
+unlimited), `used_bytes`, `remaining_bytes` (read-only),
 `sub_enabled`, `sub_token` (generated), and the attachment fields
 `outbounds` / `selected_outbound` / `routing_mode` (see Routing below;
 empty `outbounds` = inherit from inbound).
@@ -83,8 +96,30 @@ Fields: `name`, `protocol`, `port`, `enabled`, `sni`, `path`,
 `service_name`, `host`, `outbounds`, `selected_outbound`, `routing_mode`,
 `extra` (protocol-specific JSON).
 
-Protocols: `vless-reality`, `vless-ws`, `vless-grpc`, `vmess-ws`,
-`vmess-tcp`, `trojan`, `shadowsocks`, `anytls`, `hysteria2`, `tuic`.
+Protocols: `vless-reality`, `vless-ws`, `vless-grpc`, `vless-xhttp`,
+`vmess-ws`, `vmess-tcp`, `trojan`, `shadowsocks`, `shadowtls`,
+`anytls`, `hysteria2`, `tuic`, `mtproto`. `port` omitted/0/`"auto"`
+auto-assigns a free port; edit with `"port":"auto"` reassigns.
+
+- `vless-xhttp`: Xray-front-owned (sing-box has no XHTTP transport).
+  Path fallbacks to loopback Xray XHTTP inbounds (base + one
+  random-path variant per attached outbound, same UUID), exiting via
+  per-user SOCKS into sing-box `auth_user` routing. Links
+  `type=xhttp&security=tls&host=..&path=..&mode=auto&sni=..&fp=chrome&pcs=..&encryption=none`;
+  CF twin `mode=stream-up`, no pcs/insecure. packet-up cannot
+  traverse exact-path fallbacks (verified live) and is not emitted.
+  No sing-box-format entry; clash `network: xhttp`. `extra.mode`
+  overrides direct-link mode. Service name `wsfront` (alias
+  `xhttpfront`); status lists `fronts[]` with kind ws|xhttp.
+- `shadowtls`: sing-box native v3 (pin 1.13.8; AnyTLS also needs
+  >= 1.12 — the old 1.11.15 pin rejected the whole config).
+  `sni` = handshake front domain (default `www.microsoft.com`,
+  self-heals), `extra.handshake_port` (default 443), `extra.method`
+  (default `aes-256-gcm`). Detour to a loopback Shadowsocks inbound;
+  same UUID is the password on both layers. Link is SIP002
+  `ss://...?plugin=shadow-tls;host=..;password=..;version=3`;
+  sing-box format emits SS + shadowtls detour pair; clash plugin
+  form. No path variants (attachment routing only), same for AnyTLS.
 
 - Reality keys are generated with `sing-box generate reality-keypair` when
   the binary is present and stored in `extra`
@@ -290,7 +325,7 @@ State: `enabled`, `mode` (`quick|token`), `token`, `hostname`,
 ### Helpers
 
 `status` includes helper presence. Downloads are version-pinned
-(sing-box 1.11.15, xray 25.3.6, cloudflared 2026.12.2 with pinned SHA-256; an older managed cloudflared is re-downloaded on sync/ensure) from upstream GitHub
+(sing-box 1.13.8, xray 25.3.6, cloudflared 2026.12.2 with pinned SHA-256; an older managed cloudflared is re-downloaded on sync/ensure) from upstream GitHub
 releases via curl. SHA-256 is verified when configured
 (`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf` with
 `name=<hex>` lines); `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads.
@@ -338,9 +373,32 @@ stay server-side (never ship it to the browser).
   After a sandbox reboot: re-run `install.sh` (state preserved) or start
   `acheron serve` + `acheron api services nuclear-start`.
 - Bind the panel API to loopback; reach it via `ssh -L` or cloudflared.
-- Fixed local ports: clash_api `127.0.0.1:19090`, tor 9050+n, psiphon 18081+n,
-  awg 19100+idx, openvpn 19200+idx, xray 19300+idx. Validation rejects
-  inbound/DNS/engine port conflicts.
+- Fixed local ports: clash_api `127.0.0.1:19090`, xray stats api
+  `127.0.0.1:19094`, tor 9050+n, psiphon 18081+n, awg 19100+idx,
+  openvpn 19200+idx, xray 19300+idx, front/shadowtls loopbacks
+  19400+. Validation rejects inbound/DNS/engine/SSH/reserved port
+  conflicts with `code:"port_conflict"`. `ports` commands read
+  `/proc/net/tcp{,6}` + try-bind (no `ss`/`ip` needed).
+- Watchdog: `serve` ticks every `ACH_WATCHDOG_SECS` (default 5):
+  dead-but-desired sidecars (pidfile present = started, absent =
+  deliberately stopped) restart with exponential backoff
+  (`ACH_WATCHDOG_BACKOFF_SECS` base, 60s cap, 10 consecutive
+  failures then exhausted until manual start). Covers singbox,
+  wsfront/xhttpfront, cloudflared (if enabled), mtproto, dns,
+  attached helpers. State `run/watchdog.json`, log
+  `logs/watchdog.log`, status in `status.watchdog`.
+- Traffic: `usage sync` polls clash_api `/connections` (attributed
+  by metadata user or `route-user-<id>` chain) and Xray stats
+  (`user>>>` counters, reset on read), applying real deltas to
+  `used_bytes`. Verified live: pinned sing-box 1.13.8 clash_api
+  reports no connections and Xray 25.3.6 stats stay zero for XHTTP,
+  so on pinned builds `used_bytes` only moves when set via API —
+  every usage result carries this `limitation`. Enforcement is
+  real regardless: at/over `traffic_limit_bytes` or past
+  `expire_at` the user leaves the generated configs on next sync
+  (watchdog tick re-syncs on active-set change), sub fetch 404s,
+  and `sub fetch`/`sub check` expose `usage` +
+  `subscription_userinfo`.
 - DNS tunnels need inbound UDP; OpenVPN needs TUN/root in practice; tor and
   psiphon are the RAM-heavy helpers (hence idle sleep).
 
@@ -359,3 +417,7 @@ stay server-side (never ship it to the browser).
 - slipstream/vaydns key material: server defaults; only dnstt key
   generation is implemented.
 - HTTP API has no TLS (std-only) — tunnel/proxy it.
+- XHTTP packet-up cannot traverse the exact-path Xray front;
+  CF XHTTP twins are stream-up and untested through a real tunnel.
+- Per-user byte counting is counter-limited (see Traffic above);
+  limits/expiry enforcement does not depend on it.

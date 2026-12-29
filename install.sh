@@ -21,6 +21,9 @@
 #   ACH_RELEASE_SHA256  optional sha256 of the release asset; verified if set
 #   ACH_FORCE_UPDATE 1 = reinstall even if asset version <= current
 #   ACH_NO_START    1 = install only, do not (re)start the panel API
+#   ACH_BOOTSTRAP   1 = after start, run `acheron api bootstrap`
+#                   (WS+Reality+user+direct, auto ports; set
+#                   ACH_PUBLIC_HOST and ACH_BOOTSTRAP_MTPROTO=1 too)
 #
 # The downloaded binary's --version is verified before the swap and the
 # running version after; an asset that is not newer is reported honestly
@@ -207,10 +210,17 @@ elif [ -n "${ACH_RELEASE_URL:-}" ]; then
       rm -rf "$STAGE" "$DL"
       ;;
     *.zip)
-      command -v unzip >/dev/null 2>&1 || { rm -f "$DL"; die "unzip is required for .zip release assets"; }
+      # Bare sandboxes have no unzip: fall back to python3 zipfile.
       STAGE="$BIN_DIR/.acheron-extract.$$"
       mkdir -p "$STAGE"
-      unzip -o -q "$DL" -d "$STAGE" || { rm -rf "$STAGE" "$DL"; die "unzip extraction failed"; }
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -o -q "$DL" -d "$STAGE" || { rm -rf "$STAGE" "$DL"; die "unzip extraction failed"; }
+      elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$DL" "$STAGE" \
+          || { rm -rf "$STAGE" "$DL"; die "python3 zip extraction failed"; }
+      else
+        rm -rf "$STAGE" "$DL"; die "zip release asset needs unzip or python3 (default asset is a raw binary and needs neither)"
+      fi
       FOUND=$(find "$STAGE" -type f -name acheron | head -n 1)
       [ -n "$FOUND" ] || { rm -rf "$STAGE" "$DL"; die "release zip contains no 'acheron' binary"; }
       cp "$FOUND" "$TMP_BIN"
@@ -290,6 +300,10 @@ if [ ! -f "$ACH_HOME/install.sh" ] && command -v curl >/dev/null 2>&1; then
   curl -fsSL --max-time 30 -o "$ACH_HOME/install.sh" "$ACH_INSTALL_URL" 2>/dev/null || rm -f "$ACH_HOME/install.sh"
 fi
 
+case "$(uname -m 2>/dev/null || echo unknown)" in
+  x86_64|amd64|aarch64|arm64) : ;;
+  *) log "warning: untested architecture $(uname -m 2>/dev/null); release asset may not run" ;;
+esac
 log "starting panel API on $ACH_HOST:$ACH_PORT (state: $ACH_HOME)"
 ACH_HOME="$ACH_HOME" ACH_PORT="$ACH_PORT" ACH_HOST="$ACH_HOST" ACH_SANDBOX="$ACH_SANDBOX" \
   nohup "$BIN" serve --port "$ACH_PORT" >> "$ACH_HOME/logs/panel-api.log" 2>&1 &
@@ -316,6 +330,14 @@ done
 
 if [ "$ok" = "1" ] && kill -0 "$NEW_PID" 2>/dev/null; then
   log "panel API running (pid $NEW_PID) — http://$ACH_HOST:$ACH_PORT/health"
+  if [ "${ACH_BOOTSTRAP:-0}" = "1" ]; then
+    log "ACH_BOOTSTRAP=1: running default setup (WS+Reality+user+direct, auto ports)"
+    BOOT_ARGS=""
+    [ -n "${ACH_PUBLIC_HOST:-}" ] && BOOT_ARGS="$BOOT_ARGS --host $ACH_PUBLIC_HOST"
+    [ "${ACH_BOOTSTRAP_MTPROTO:-0}" = "1" ] && BOOT_ARGS="$BOOT_ARGS --mtproto"
+    # shellcheck disable=SC2086
+    ACH_HOME="$ACH_HOME" "$BIN" api bootstrap $BOOT_ARGS || log "warning: bootstrap reported errors (see output above); panel API is up"
+  fi
   log "next: $BIN api status   (API token is printed in logs/panel-api.log on first serve)"
 else
   log "WARNING: panel API did not become healthy; last log lines:"

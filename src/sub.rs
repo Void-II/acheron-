@@ -8,6 +8,14 @@
 //!   both are simply omitted; run sync first to generate certs). JSON
 //!   formats keep their format-specific pin field (vmess JSON `pinSHA256`,
 //!   sing-box `certificate`, clash `fingerprint:`).
+//! - XHTTP (vless-xhttp): `type=xhttp` links + per-outbound
+//!   random-path variants + CF twin (mode=stream-up; packet-up
+//!   cannot traverse the exact-path front). No sing-box entry
+//!   (sing-box has no XHTTP transport); clash carries network:
+//!   xhttp. ShadowTLS: ss:// SIP002 shadow-tls plugin link,
+//!   sing-box SS+shadowtls detour pair, clash plugin form; no
+//!   variants (no path), attachment routing only. AnyTLS likewise
+//!   base-only.
 //! - MTProto inbounds render as `tg://proxy?...` lines in plain/base64
 //!   subs and are omitted from singbox/clash (no broken entry).
 //! - Link host: settings.host, else state.public_host, else inbound.host,
@@ -186,6 +194,7 @@ fn build_link(
     let pin = if is_cf { String::new() } else { inbound.cert_fingerprint.clone() };
     let ws_path = match variant_path {
         Some(p) => p.to_string(),
+        None if inbound.path.is_empty() && inbound.is_xhttp() => "/xhttp".to_string(),
         None if inbound.path.is_empty() => "/".to_string(),
         None => inbound.path.clone(),
     };
@@ -296,18 +305,44 @@ fn build_link(
             );
             (url, obj(sb), clash)
         }
-        "vless-ws" | "vless-grpc" => {
+        "vless-ws" | "vless-grpc" | "vless-xhttp" => {
             let is_ws = inbound.protocol == "vless-ws";
+            let is_xhttp = inbound.is_xhttp();
             // Order: type&security&host&path&sni&fp&pcs&encryption
             let mut pairs: Vec<(&str, String)> = vec![
-                ("type", if is_ws { "ws" } else { "grpc" }.to_string()),
+                (
+                    "type",
+                    if is_ws {
+                        "ws"
+                    } else if is_xhttp {
+                        "xhttp"
+                    } else {
+                        "grpc"
+                    }
+                    .to_string(),
+                ),
                 ("security", "tls".to_string()),
             ];
-            if is_ws {
+            if is_ws || is_xhttp {
                 pairs.push(("host", ws_host.clone()));
                 pairs.push(("path", ws_path.clone()));
             } else {
                 pairs.push(("serviceName", grpc_service.clone()));
+            }
+            if is_xhttp {
+                // packet-up cannot traverse the exact-path front;
+                // direct = auto (stream-up), CF twin = stream-up.
+                let mode = if is_cf {
+                    "stream-up".to_string()
+                } else {
+                    let m = inbound.extra.get_str("mode");
+                    if m.is_empty() || m == "packet-up" {
+                        "auto".to_string()
+                    } else {
+                        m.to_string()
+                    }
+                };
+                pairs.push(("mode", mode));
             }
             pairs.push(("sni", sni.clone()));
             pairs.push(("fp", fingerprint.clone()));
@@ -316,18 +351,26 @@ fn build_link(
             let url = format!("vless://{}@{}:{}{}#{}", cred, h, port, query(&pairs), frag);
             let transport = if is_ws {
                 ws_transport()
+            } else if is_xhttp {
+                // sing-box has no XHTTP transport: no singbox entry
+                // (like MTProto), the share link + clash carry it.
+                J::Null
             } else {
                 obj(vec![("type", s("grpc")), ("service_name", s(&grpc_service))])
             };
-            let sb = obj(vec![
-                ("type", s("vless")),
-                ("tag", s(&tag)),
-                ("server", s(&host)),
-                ("server_port", n(port as i64)),
-                ("uuid", s(&cred)),
-                ("tls", tls_json(None)),
-                ("transport", transport),
-            ]);
+            let sb = if is_xhttp {
+                J::Null
+            } else {
+                obj(vec![
+                    ("type", s("vless")),
+                    ("tag", s(&tag)),
+                    ("server", s(&host)),
+                    ("server_port", n(port as i64)),
+                    ("uuid", s(&cred)),
+                    ("tls", tls_json(None)),
+                    ("transport", transport),
+                ])
+            };
             let mut clash = format!(
                 "- name: {}\n  type: vless\n  server: {}\n  port: {}\n  uuid: {}\n  udp: true\n  tls: true\n  servername: {}\n  client-fingerprint: {}\n  skip-cert-verify: {}\n",
                 yaml_str(&remark),
@@ -346,6 +389,14 @@ fn build_link(
                     "  network: ws\n  ws-opts:\n    path: {}\n    headers:\n      Host: {}\n",
                     yaml_str(&ws_path),
                     yaml_str(&ws_host)
+                ));
+            } else if is_xhttp {
+                let mode = if is_cf { "stream-up" } else { "auto" };
+                clash.push_str(&format!(
+                    "  network: xhttp\n  xhttp-opts:\n    path: {}\n    host: {}\n    mode: {}\n",
+                    yaml_str(&ws_path),
+                    yaml_str(&ws_host),
+                    mode
                 ));
             } else {
                 clash.push_str(&format!(
@@ -473,6 +524,83 @@ fn build_link(
                 yaml_str(&host),
                 port,
                 yaml_str(method),
+                yaml_str(&cred),
+            );
+            (url, sb, clash)
+        }
+        "shadowtls" => {
+            // SIP002 ss:// with shadow-tls plugin; same UUID is the
+            // password on both layers. No pcs (no cert of ours; the
+            // handshake fronts the real sni site), no insecure.
+            let method = {
+                let m = inbound.extra.get_str("method");
+                if m.is_empty() { "aes-256-gcm" } else { m }
+            };
+            let handshake = if inbound.sni.is_empty() {
+                DEFAULT_FRONT_SNI.to_string()
+            } else {
+                inbound.sni.clone()
+            };
+            let userinfo = util::b64_encode(format!("{}:{}", method, cred).as_bytes());
+            let plugin = format!(
+                "shadow-tls;host={};password={};version=3",
+                handshake, cred
+            );
+            let url = format!(
+                "ss://{}@{}:{}/?plugin={}#{}",
+                userinfo,
+                h,
+                port,
+                util::pct_encode_query(&plugin),
+                frag
+            );
+            // sing-box: shadowsocks outbound detouring via shadowtls.
+            // Two outbounds share the link slot via a selector-free
+            // pair encoded as one object is impossible, so the
+            // singbox format carries the SS outbound with detour to
+            // a companion tag emitted by render (see below).
+            let sb = obj(vec![
+                ("type", s("shadowsocks")),
+                ("tag", s(&tag)),
+                ("server", s(&host)),
+                ("server_port", n(port as i64)),
+                ("method", s(method)),
+                ("password", s(&cred)),
+                ("detour", s(&format!("{}-tls", tag))),
+                (
+                    "_shadowtls_companion",
+                    obj(vec![
+                        ("type", s("shadowtls")),
+                        ("tag", s(&format!("{}-tls", tag))),
+                        ("server", s(&host)),
+                        ("server_port", n(port as i64)),
+                        ("version", n(3)),
+                        ("password", s(&cred)),
+                        (
+                            "tls",
+                            obj(vec![
+                                ("enabled", b(true)),
+                                ("server_name", s(&handshake)),
+                                (
+                                    "utls",
+                                    obj(vec![
+                                        ("enabled", b(true)),
+                                        ("fingerprint", s(&fingerprint)),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]);
+            let clash = format!(
+                "- name: {}\n  type: ss\n  server: {}\n  port: {}\n  cipher: {}\n  password: {}\n  udp: true\n  plugin: shadow-tls\n  plugin-opts:\n    host: {}\n    password: {}\n    version: 3\n",
+                yaml_str(&remark),
+                yaml_str(&host),
+                port,
+                yaml_str(method),
+                yaml_str(&cred),
+                yaml_str(&handshake),
                 yaml_str(&cred),
             );
             (url, sb, clash)
@@ -648,14 +776,14 @@ pub fn user_links_cf(state: &State, user: &User, cf_hostname: Option<&str>) -> V
         if !link.url.is_empty() {
             links.push(link);
         }
-        if let (Some(host), true) = (cf, inbound.is_ws()) {
+        if let (Some(host), true) = (cf, inbound.has_path_variants()) {
             let cf_link = build_link(state, user, inbound, Some(host), selected, 1, None, None);
             if !cf_link.url.is_empty() {
                 links.push(cf_link);
             }
         }
-        // Per-outbound random-path variants (WS only).
-        if inbound.is_ws() {
+        // Per-outbound random-path variants (WS + XHTTP).
+        if inbound.has_path_variants() {
             for member in &members {
                 let Some(path) = inbound.variant_path(&member.id) else {
                     continue;
@@ -734,7 +862,18 @@ pub fn render_cf(state: &State, user: &User, format: &str, cf_hostname: Option<&
                 ("outbounds", arr(tags.iter().map(|t| s(t)).collect())),
                 ("interrupt_exist_connections", b(false)),
             ])];
-            outbounds.extend(links.iter().map(|l| l.singbox.clone()));
+            for l in &links {
+                let mut sb = l.singbox.clone();
+                if let Some(companion) = sb.get("_shadowtls_companion").cloned() {
+                    if let J::Obj(pairs) = &mut sb {
+                        pairs.retain(|(k, _)| k != "_shadowtls_companion");
+                    }
+                    outbounds.push(sb);
+                    outbounds.push(companion);
+                } else {
+                    outbounds.push(sb);
+                }
+            }
             outbounds.push(obj(vec![("type", s("direct")), ("tag", s("direct"))]));
             obj(vec![
                 ("log", obj(vec![("level", s("info")), ("timestamp", b(true))])),
@@ -828,7 +967,13 @@ pub fn check(state: &State, token_or_uuid: &str) -> J {
                 ("traffic_exceeded", b(exceeded)),
                 ("used_bytes", n(u.used_bytes)),
                 ("traffic_limit_bytes", n(u.traffic_limit_bytes)),
+                ("remaining_bytes", n(u.remaining_bytes())),
                 ("expiry_unix", n(u.expiry_unix)),
+                ("expire_at", n(u.expiry_unix)),
+                (
+                    "subscription_userinfo",
+                    s(&crate::usage::subscription_userinfo(u)),
+                ),
                 ("error", s(&error)),
             ])
         }
@@ -1154,5 +1299,66 @@ mod tests {
         let tags: Vec<String> = links.iter().map(|l| l.singbox.get_str("tag").to_string()).collect();
         let mut dedup = tags.clone(); dedup.sort(); dedup.dedup();
         assert_eq!(tags.len(), dedup.len(), "{:?}", tags);
+    }
+
+    #[test]
+    fn xhttp_and_shadowtls_links() {
+        let (mut st, mut user) = sample();
+        st.settings.remark_template = String::new();
+        st.inbounds = vec![
+            Inbound {
+                id: "xh".into(), name: "XH".into(), protocol: "vless-xhttp".into(),
+                port: 8446, sni: "cdn.example.com".into(), path: "/xh".into(),
+                host: "cdn.example.com".into(), cert_fingerprint: "aabbcc".into(),
+                ..Inbound::default()
+            },
+            Inbound {
+                id: "st".into(), name: "ST".into(), protocol: "shadowtls".into(),
+                port: 8447, sni: "www.microsoft.com".into(),
+                ..Inbound::default()
+            },
+        ];
+        st.outbounds.push(crate::model::Outbound {
+            id: "socks1".into(), name: "Socks".into(), kind: "socks".into(),
+            host: "127.0.0.1".into(), port: 1080, ..Default::default()
+        });
+        st.users[0].outbounds = vec!["direct".into(), "socks1".into()];
+        st.users[0].selected_outbound = "direct".into();
+        user.outbounds = st.users[0].outbounds.clone();
+        user.selected_outbound = "direct".into();
+        st.heal_variant_paths();
+        let links = user_links_cf(&st, &user, Some("edge.example.com"));
+        // xh: base+CF+2 variants+2 variant CF = 6; st: base only.
+        assert_eq!(links.len(), 7, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
+        let xh = links.iter().find(|l| l.remark == "XH").unwrap();
+        assert!(xh.url.contains("type=xhttp"), "{}", xh.url);
+        assert!(xh.url.contains("mode=auto"), "{}", xh.url);
+        assert!(xh.url.contains("pcs=aabbcc"), "{}", xh.url);
+        assert!(xh.url.contains(&user.uuid), "{}", xh.url);
+        assert!(matches!(xh.singbox, J::Null));
+        assert!(xh.clash.contains("network: xhttp"), "{}", xh.clash);
+        let xh_cf = links.iter().find(|l| l.remark == "XH · CF").unwrap();
+        assert!(xh_cf.url.contains("@edge.example.com:443"), "{}", xh_cf.url);
+        assert!(xh_cf.url.contains("mode=stream-up"), "{}", xh_cf.url);
+        assert!(!xh_cf.url.contains("pcs="), "{}", xh_cf.url);
+        assert!(!xh_cf.url.contains("allowInsecure"), "{}", xh_cf.url);
+        let var = links.iter().find(|l| l.remark == "XH · Socks").unwrap();
+        assert!(var.url.contains("type=xhttp"), "{}", var.url);
+        assert!(!var.url.contains("path=%2Fxh&"), "{}", var.url);
+
+        let st_link = links.iter().find(|l| l.remark == "ST").unwrap();
+        assert!(st_link.url.starts_with("ss://"), "{}", st_link.url);
+        assert!(st_link.url.contains("plugin=shadow-tls"), "{}", st_link.url);
+        assert!(!st_link.url.contains("insecure"), "{}", st_link.url);
+        assert!(st_link.clash.contains("plugin: shadow-tls"), "{}", st_link.clash);
+        // singbox render expands the detour companion.
+        let sb = render_cf(&st, &user, "singbox", None);
+        let parsed = J::parse(&sb).unwrap();
+        let tags: Vec<&str> = parsed.get_arr("outbounds").iter()
+            .map(|o| o.get_str("tag")).collect();
+        assert!(tags.contains(&"in-st"), "{:?}", tags);
+        assert!(tags.contains(&"in-st-tls"), "{:?}", tags);
+        assert!(!sb.contains("_shadowtls_companion"));
+        assert!(!sb.contains("xhttp"));
     }
 }

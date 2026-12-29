@@ -1,4 +1,4 @@
-# Acheron v0.2.5
+# Acheron v0.3.0
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -121,9 +121,9 @@ not — sync never claims verified when it is not.
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.2.5)
+## Honest stubs / limitations (v0.3.0)
 
-- Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
+- Helper downloads are version-pinned for sing-box (1.13.8), xray (25.3.6)
   and cloudflared (2026.12.2, with pinned per-arch SHA-256 from the
   upstream release notes; a managed cloudflared older than the pin is
   re-downloaded on sync/ensure and the tunnel restarted on it).

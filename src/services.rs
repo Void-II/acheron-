@@ -164,11 +164,29 @@ pub fn wsfront_config_path() -> PathBuf {
 
 pub fn wsfront_status(state: &State) -> J {
     let pid = read_pid("wsfront").unwrap_or(0);
+    let plan = crate::singbox::front_plan(state);
     obj(vec![
         ("name", s("wsfront")),
-        ("needed", b(crate::singbox::wsfront_needed(state))),
+        ("needed", b(crate::singbox::front_needed(state))),
         ("running", b(helpers::pid_alive(pid))),
         ("pid", n(pid)),
+        (
+            "fronts",
+            arr(plan
+                .iter()
+                .map(|f| {
+                    obj(vec![
+                        ("inbound", s(&f.inbound_id)),
+                        ("kind", s(&f.kind)),
+                        ("variants", n(f.variants.len() as i64)),
+                    ])
+                })
+                .collect()),
+        ),
+        (
+            "xhttp_limitation",
+            s("xhttp packet-up cannot traverse the exact-path front; direct links use mode=auto, CF twins mode=stream-up (CF xhttp untested live)"),
+        ),
     ])
 }
 
@@ -324,7 +342,7 @@ pub fn cloudflared_target_port(state: &State) -> i64 {
     state
         .inbounds
         .iter()
-        .find(|i| i.enabled && i.is_ws())
+        .find(|i| i.enabled && i.has_path_variants())
         .map(|i| i.port as i64)
         .unwrap_or(0)
 }
@@ -825,6 +843,7 @@ pub fn services_status(state: &State) -> J {
         ),
         ("dns", dns::status_all(state)),
         ("helpers", helpers::helper_status()),
+        ("watchdog", crate::watchdog::status(state)),
     ])
 }
 
@@ -838,7 +857,7 @@ pub fn start_service(state: &State, name: &str) -> Result<J, String> {
         "singbox" | "sing-box" => start_singbox(),
         "panel-api" | "api" | "panel" => start_panel_api(state),
         "cloudflared" => start_cloudflared(state),
-        "wsfront" => start_wsfront(state),
+        "wsfront" | "xhttpfront" | "front" => start_wsfront(state),
         "mtproto" => Ok(sync_mtproto(state)),
         _ => {
             if let Some(id) = name.strip_prefix("mtproto:") {
@@ -864,7 +883,7 @@ pub fn start_service(state: &State, name: &str) -> Result<J, String> {
                 helpers::start_helper_result(state, ob)
             } else {
                 Err(format!(
-                    "unknown service '{}' (singbox|panel-api|cloudflared|wsfront|mtproto[:<id>]|dns:<id>|helper:<outbound-id>)",
+                    "unknown service '{}' (singbox|panel-api|cloudflared|wsfront|xhttpfront|mtproto[:<id>]|dns:<id>|helper:<outbound-id>)",
                     name
                 ))
             }
@@ -877,7 +896,7 @@ pub fn stop_service(state: &State, name: &str) -> Result<J, String> {
         "singbox" | "sing-box" => stop_singbox(),
         "panel-api" | "api" | "panel" => stop_panel_api(),
         "cloudflared" => stop_cloudflared(),
-        "wsfront" => stop_wsfront(),
+        "wsfront" | "xhttpfront" | "front" => stop_wsfront(),
         "mtproto" => {
             let mut results = Vec::new();
             for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {

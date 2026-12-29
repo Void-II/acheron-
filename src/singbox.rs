@@ -26,6 +26,13 @@
 //!   `route-inbound-<id>` / `route-default`; route.final is `block`.
 //!   There is no group concept in state/API/sub; these tags are
 //!   internal sing-box names only.
+//! - XHTTP (vless-xhttp) is always Xray-front-owned: path fallbacks
+//!   to loopback Xray XHTTP inbounds (base + per-outbound variants,
+//!   same UUID), exiting via per-user SOCKS into sing-box auth_user
+//!   routing. packet-up cannot traverse exact-path fallbacks.
+//! - ShadowTLS is sing-box native (v3, handshake front domain,
+//!   detour to a loopback Shadowsocks inbound); AnyTLS is sing-box
+//!   native since 1.12 (pin 1.13.8). Neither has path variants.
 //! - WS outbound variants: a WS inbound whose users have attached
 //!   outbounds gets one extra loopback sing-box inbound per outbound
 //!   (random stored path, same user UUIDs, route auth_user -> exactly
@@ -57,6 +64,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 pub const CLASH_API_PORT: u16 = 19090;
+/// Xray front stats API (dokodemo-door, loopback only).
+pub const XRAY_STATS_PORT: u16 = 19094;
 pub const TOR_SOCKS_PORT: u16 = 9050;
 pub const PSIPHON_SOCKS_PORT: u16 = 18081;
 
@@ -75,32 +84,54 @@ pub fn variant_tag(inbound_id: &str, outbound_id: &str) -> String {
     format!("in-{}-v-{}", inbound_id, util::slug(outbound_id))
 }
 
-/// One per-outbound WS variant: random path -> loopback sing-box
-/// inbound routing allowed users to exactly this outbound.
+/// One per-outbound path variant: random path -> loopback inbound
+/// routing allowed users to exactly this outbound. WS variants land
+/// on a loopback sing-box WS inbound; XHTTP variants land on a
+/// loopback Xray XHTTP inbound whose traffic exits via a per-variant
+/// sing-box SOCKS inbound (`socks_port`, 0 for WS).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WsVariant {
     pub outbound_id: String,
     pub path: String,
     pub loopback_port: u16,
+    pub socks_port: u16,
     pub allowed_users: Vec<String>,
 }
 
-/// A WS inbound fronted by Xray path demux (base + variants loopback).
+/// An inbound fronted by the Xray path-demux front. WS inbounds are
+/// fronted only when variants exist (else sing-box owns the port);
+/// XHTTP inbounds are always fronted (sing-box has no XHTTP
+/// transport, so the front + loopback Xray inbounds + sing-box
+/// SOCKS auth is the only path). `socks_base_port` is the sing-box
+/// SOCKS inbound for XHTTP base traffic (0 for WS).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WsFront {
     pub inbound_id: String,
+    pub kind: String, // "ws" | "xhttp"
     pub base_loopback_port: u16,
+    pub socks_base_port: u16,
     pub variants: Vec<WsVariant>,
 }
 
-/// Plan WS fronts from state. A variant exists only when its random
-/// path is stored (sync ran) and at least one active user's effective
-/// attachment contains the outbound. Loopback ports are deterministic
-/// (19400+, skipping reserved/inbound/helper ports).
-pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
+pub fn socks_tag(inbound_id: &str) -> String {
+    format!("in-{}-socks", inbound_id)
+}
+pub fn variant_socks_tag(inbound_id: &str, outbound_id: &str) -> String {
+    format!("in-{}-v-{}-socks", inbound_id, util::slug(outbound_id))
+}
+pub fn shadowtls_ss_tag(inbound_id: &str) -> String {
+    format!("in-{}-ss", inbound_id)
+}
+
+/// Deterministic loopback allocations (19400+, skipping reserved /
+/// inbound / helper ports): front plans + ShadowTLS detour SS ports,
+/// allocated in inbound order so generate(), the front config and
+/// the port map always agree.
+pub fn plan_loopbacks(state: &State) -> (Vec<WsFront>, Vec<(String, u16)>) {
     let mut reserved: Vec<u16> = state.inbounds.iter().map(|i| i.port).collect();
     reserved.extend(state.known_reserved_ports().iter().map(|(p, _)| *p));
     reserved.push(CLASH_API_PORT);
+    reserved.push(XRAY_STATS_PORT);
     let mut next: u32 = 19400;
     let mut alloc = |reserved: &Vec<u16>| -> u16 {
         loop {
@@ -115,7 +146,19 @@ pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
         }
     };
     let mut fronts = Vec::new();
-    for inbound in state.inbounds.iter().filter(|i| i.enabled && i.is_ws()) {
+    let mut shadowtls_ports: Vec<(String, u16)> = Vec::new();
+    for inbound in state.inbounds.iter().filter(|i| i.enabled) {
+        if inbound.is_shadowtls() {
+            let port = alloc(&reserved);
+            if port != 0 {
+                reserved.push(port);
+                shadowtls_ports.push((inbound.id.clone(), port));
+            }
+            continue;
+        }
+        if !inbound.has_path_variants() {
+            continue;
+        }
         // Union of attached outbounds across active users, stable order.
         let mut member_ids: Vec<String> = Vec::new();
         for user in state.users.iter().filter(|u| u.active()) {
@@ -125,6 +168,7 @@ pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
                 }
             }
         }
+        let is_xhttp = inbound.is_xhttp();
         let mut variants = Vec::new();
         for oid in &member_ids {
             let Some(path) = inbound.variant_path(oid) else { continue };
@@ -149,14 +193,25 @@ pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
                 continue;
             }
             reserved.push(port);
+            let socks_port = if is_xhttp {
+                let sp = alloc(&reserved);
+                if sp == 0 {
+                    continue;
+                }
+                reserved.push(sp);
+                sp
+            } else {
+                0
+            };
             variants.push(WsVariant {
                 outbound_id: oid.clone(),
                 path,
                 loopback_port: port,
+                socks_port,
                 allowed_users,
             });
         }
-        if variants.is_empty() {
+        if variants.is_empty() && !is_xhttp {
             continue;
         }
         let base_port = alloc(&reserved);
@@ -164,33 +219,94 @@ pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
             continue;
         }
         reserved.push(base_port);
+        let socks_base_port = if is_xhttp {
+            let sp = alloc(&reserved);
+            if sp == 0 {
+                continue;
+            }
+            reserved.push(sp);
+            sp
+        } else {
+            0
+        };
         fronts.push(WsFront {
             inbound_id: inbound.id.clone(),
+            kind: if is_xhttp { "xhttp".to_string() } else { "ws".to_string() },
             base_loopback_port: base_port,
+            socks_base_port,
             variants,
         });
     }
-    fronts
+    (fronts, shadowtls_ports)
 }
 
+pub fn front_plan(state: &State) -> Vec<WsFront> {
+    plan_loopbacks(state).0
+}
+
+/// Compat alias (pre-0.3.0 name).
+pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
+    front_plan(state)
+}
+
+/// Loopback Shadowsocks detour port per enabled ShadowTLS inbound.
+pub fn shadowtls_ss_ports(state: &State) -> Vec<(String, u16)> {
+    plan_loopbacks(state).1
+}
+
+pub fn front_needed(state: &State) -> bool {
+    !front_plan(state).is_empty()
+}
+
+/// Compat alias (pre-0.3.0 name); the front now also owns XHTTP.
 pub fn wsfront_needed(state: &State) -> bool {
-    !ws_front_plan(state).is_empty()
+    front_needed(state)
 }
 
-/// Xray front config: one VLESS/VMess TCP+TLS inbound per fronted WS
-/// inbound, ALPN http/1.1, path fallbacks to loopback sing-box WS
-/// inbounds. Unknown path has no fallback and is rejected. None when
-/// no front is needed. Cert files are the inbound's own (pcs pin and
-/// cloudflared No-TLS-Verify keep working unchanged).
-pub fn wsfront_config(state: &State) -> Option<J> {
-    let fronts = ws_front_plan(state);
+/// Xray front config: one VLESS/VMess TCP+TLS inbound per fronted
+/// WS/XHTTP inbound, ALPN http/1.1, path fallbacks to loopback
+/// inbounds (sing-box WS, or Xray XHTTP for vless-xhttp). Unknown
+/// path has no fallback and is rejected. XHTTP loopback inbounds
+/// carry the real users (same UUID, email = user name for stats)
+/// and exit through per-(target,user) SOCKS outbounds into sing-box
+/// SOCKS inbounds, where auth_user routing applies the attachment
+/// (base) or exactly one outbound (variant). A stats API inbound
+/// (loopback dokodemo-door, XRAY_STATS_PORT) feeds usage counting.
+/// None when no front is needed. Cert files are the inbound's own
+/// (pcs pin and cloudflared No-TLS-Verify keep working unchanged).
+///
+/// XHTTP mode note: fallback path matching is exact, and packet-up
+/// appends a session id to the path, so packet-up cannot traverse
+/// the front (verified live 2026-12-29); links use mode=auto
+/// (stream-up over http/1.1), CF twins mode=stream-up.
+pub fn front_config(state: &State) -> Option<J> {
+    let fronts = front_plan(state);
     if fronts.is_empty() {
         return None;
     }
-    let mut inbounds: Vec<J> = Vec::new();
+    let mut inbounds: Vec<J> = vec![obj(vec![
+        ("tag", s("api")),
+        ("listen", s("127.0.0.1")),
+        ("port", n(XRAY_STATS_PORT as i64)),
+        ("protocol", s("dokodemo-door")),
+        ("settings", obj(vec![("address", s("127.0.0.1"))])),
+    ])];
+    let mut outbounds: Vec<J> = vec![obj(vec![
+        ("tag", s("direct")),
+        ("protocol", s("freedom")),
+    ])];
+    let mut rules: Vec<J> = vec![obj(vec![
+        ("type", s("field")),
+        ("inboundTag", arr(vec![s("api")])),
+        ("outboundTag", s("api")),
+    ])];
     for front in &fronts {
         let inbound = state.find_inbound(&front.inbound_id)?;
-        let base_path = if inbound.path.is_empty() { "/".to_string() } else { inbound.path.clone() };
+        let base_path = if inbound.path.is_empty() {
+            if front.kind == "xhttp" { "/xhttp".to_string() } else { "/".to_string() }
+        } else {
+            inbound.path.clone()
+        };
         // Xray fallback path matching is exact, query included: a WS
         // client with early data enabled requests `<path>?ed=2048`
         // (common through Cloudflare) and would match no fallback.
@@ -226,6 +342,7 @@ pub fn wsfront_config(state: &State) -> Option<J> {
             settings.push(("decryption", s("none")));
         }
         inbounds.push(obj(vec![
+            ("tag", s(&format!("front-{}", inbound.id))),
             ("listen", s("0.0.0.0")),
             ("port", n(inbound.port as i64)),
             ("protocol", s(protocol)),
@@ -254,12 +371,160 @@ pub fn wsfront_config(state: &State) -> Option<J> {
                 ]),
             ),
         ]));
+        if front.kind == "xhttp" {
+            // Loopback XHTTP inbounds (base + variants) with real
+            // users; each exits via SOCKS into sing-box for routing.
+            let mode = {
+                let m = inbound.extra.get_str("mode");
+                if m.is_empty() { "auto" } else { m }
+            };
+            let mut targets: Vec<(String, u16, String, u16, Option<&Vec<String>>)> = vec![(
+                format!("xh-{}-base", inbound.id),
+                front.base_loopback_port,
+                base_path.clone(),
+                front.socks_base_port,
+                None,
+            )];
+            for v in &front.variants {
+                targets.push((
+                    format!("xh-{}-v-{}", inbound.id, util::slug(&v.outbound_id)),
+                    v.loopback_port,
+                    v.path.clone(),
+                    v.socks_port,
+                    Some(&v.allowed_users),
+                ));
+            }
+            for (tag, port, path, socks_port, allowed) in targets {
+                let clients: Vec<J> = state
+                    .users
+                    .iter()
+                    .filter(|u| u.active())
+                    .filter(|u| allowed.map(|a| a.contains(&u.name)).unwrap_or(true))
+                    .filter(|u| !state.effective_routing(u, inbound).members.is_empty())
+                    .map(|u| {
+                        obj(vec![
+                            ("id", s(&u.uuid)),
+                            ("email", s(&u.name)),
+                            ("level", n(0)),
+                        ])
+                    })
+                    .collect();
+                inbounds.push(obj(vec![
+                    ("tag", s(&tag)),
+                    ("listen", s("127.0.0.1")),
+                    ("port", n(port as i64)),
+                    ("protocol", s("vless")),
+                    (
+                        "settings",
+                        obj(vec![
+                            ("clients", arr(clients)),
+                            ("decryption", s("none")),
+                        ]),
+                    ),
+                    (
+                        "streamSettings",
+                        obj(vec![
+                            ("network", s("xhttp")),
+                            ("security", s("none")),
+                            (
+                                "xhttpSettings",
+                                obj(vec![("path", s(&path)), ("mode", s(mode))]),
+                            ),
+                        ]),
+                    ),
+                ]));
+                // One SOCKS outbound per user (sing-box auth_user is
+                // the routing identity) + a routing rule per user.
+                for u in state
+                    .users
+                    .iter()
+                    .filter(|u| u.active())
+                    .filter(|u| allowed.map(|a| a.contains(&u.name)).unwrap_or(true))
+                {
+                    let otag = format!("{}-to-{}", tag, util::slug(&u.id));
+                    outbounds.push(obj(vec![
+                        ("tag", s(&otag)),
+                        ("protocol", s("socks")),
+                        (
+                            "settings",
+                            obj(vec![(
+                                "servers",
+                                arr(vec![obj(vec![
+                                    ("address", s("127.0.0.1")),
+                                    ("port", n(socks_port as i64)),
+                                    (
+                                        "users",
+                                        arr(vec![obj(vec![
+                                            ("user", s(&u.name)),
+                                            ("pass", s(&u.uuid)),
+                                        ])]),
+                                    ),
+                                ])]),
+                            )]),
+                        ),
+                    ]));
+                    rules.push(obj(vec![
+                        ("type", s("field")),
+                        ("inboundTag", arr(vec![s(&tag)])),
+                        ("user", arr(vec![s(&u.name)])),
+                        ("outboundTag", s(&otag)),
+                    ]));
+                }
+                // Fail-closed catch for the loopback inbound: any
+                // user without a rule above is blocked, never direct.
+                rules.push(obj(vec![
+                    ("type", s("field")),
+                    ("inboundTag", arr(vec![s(&tag)])),
+                    ("outboundTag", s("block")),
+                ]));
+            }
+        }
     }
+    outbounds.push(obj(vec![
+        ("tag", s("block")),
+        ("protocol", s("blackhole")),
+    ]));
     Some(obj(vec![
         ("log", obj(vec![("loglevel", s("warning"))])),
+        ("stats", obj(vec![])),
+        (
+            "api",
+            obj(vec![
+                ("tag", s("api")),
+                ("services", arr(vec![s("StatsService")])),
+            ]),
+        ),
+        (
+            "policy",
+            obj(vec![
+                (
+                    "levels",
+                    obj(vec![(
+                        "0",
+                        obj(vec![
+                            ("statsUserUplink", b(true)),
+                            ("statsUserDownlink", b(true)),
+                        ]),
+                    )]),
+                ),
+                (
+                    "system",
+                    obj(vec![
+                        ("statsInboundUplink", b(true)),
+                        ("statsInboundDownlink", b(true)),
+                    ]),
+                ),
+            ]),
+        ),
         ("inbounds", arr(inbounds)),
-        ("outbounds", arr(vec![obj(vec![("protocol", s("freedom"))])])),
+        ("outbounds", arr(outbounds)),
+        ("routing", obj(vec![("rules", arr(rules))])),
     ]))
+}
+
+/// Compat alias (pre-0.3.0 name).
+pub fn wsfront_config(state: &State) -> Option<J> {
+    front_config(state)
 }
 
 pub fn config_path() -> PathBuf {
@@ -583,6 +848,12 @@ pub fn config_warnings(state: &State) -> Vec<String> {
                 i.name
             ));
         }
+        if i.is_xhttp() && i.extra.get_str("mode") == "packet-up" {
+            warnings.push(format!(
+                "inbound '{}' xhttp mode packet-up cannot traverse the path-demux front (exact path matching); use auto/stream-up",
+                i.name
+            ));
+        }
         if i.needs_tls() && i.cert_pem.trim().is_empty() {
             warnings.push(format!(
                 "inbound '{}' has no TLS certificate yet (sync generates one if openssl is present)",
@@ -657,7 +928,9 @@ fn users_json_filtered(state: &State, inbound: &Inbound, allowed: Option<&[Strin
                     obj(vec![("name", s(&name)), ("uuid", s(&cred)), ("flow", s(&flow))])
                 }
             }
-            "vless-ws" | "vless-grpc" => obj(vec![("name", s(&name)), ("uuid", s(&cred))]),
+            "vless-ws" | "vless-grpc" | "vless-xhttp" => {
+                obj(vec![("name", s(&name)), ("uuid", s(&cred))])
+            }
             "vmess-ws" | "vmess-tcp" => obj(vec![
                 ("name", s(&name)), ("uuid", s(&cred)), ("alterId", n(0)),
             ]),
@@ -666,6 +939,22 @@ fn users_json_filtered(state: &State, inbound: &Inbound, allowed: Option<&[Strin
             ]),
             _ => obj(vec![("name", s(&name)), ("password", s(&cred))]),
         });
+    }
+    if out.is_empty() && matches!(inbound.protocol.as_str(), "shadowtls" | "shadowsocks") {
+        // sing-box refuses to start these inbounds with zero users
+        // ("missing users"/"missing password"), which would take the
+        // whole core down when the last user expires. A dummy user
+        // with an unguessable password keeps the port owned and
+        // fail-closed: no route rule matches its auth_user.
+        out.push(obj(vec![
+            ("name", s("acheron-disabled")),
+            (
+                "password",
+                s(&util::sha256_hex(
+                    format!("acheron-disabled:{}", inbound.id).as_bytes(),
+                )),
+            ),
+        ]));
     }
     out
 }
@@ -688,10 +977,10 @@ fn tls_inbound_json(state: &State, inbound: &Inbound) -> J {
 
 fn inbound_json(state: &State, inbound: &Inbound) -> J {
     let typ = match inbound.protocol.as_str() {
-        "vless-reality" | "vless-ws" | "vless-grpc" => "vless",
+        "vless-reality" | "vless-ws" | "vless-grpc" | "vless-xhttp" => "vless",
         "vmess-ws" | "vmess-tcp" => "vmess",
         "shadowsocks" => "shadowsocks",
-        other => other, // trojan | anytls | hysteria2 | tuic
+        other => other, // trojan | shadowtls | anytls | hysteria2 | tuic
     };
     let mut pairs: Vec<(&str, J)> = vec![
         ("type", s(typ)),
@@ -777,6 +1066,35 @@ fn inbound_json(state: &State, inbound: &Inbound) -> J {
             pairs.push(("congestion_control", s(cc)));
             pairs.push(("tls", tls_inbound_json(state, inbound)));
         }
+        "shadowtls" => {
+            // v3 handshake fronts a real site; detour to the loopback
+            // Shadowsocks inbound that carries user auth + routing.
+            let handshake_server = {
+                let banned = [
+                    state.settings.host.as_str(),
+                    state.public_host.as_str(),
+                    inbound.host.as_str(),
+                ];
+                if valid_front_domain(&inbound.sni, &banned) {
+                    inbound.sni.clone()
+                } else {
+                    DEFAULT_FRONT_SNI.to_string()
+                }
+            };
+            let handshake_port = {
+                let v = inbound.extra.get_i64("handshake_port");
+                if (1..=65535).contains(&v) { v } else { 443 }
+            };
+            pairs.push(("version", n(3)));
+            pairs.push((
+                "handshake",
+                obj(vec![
+                    ("server", s(&handshake_server)),
+                    ("server_port", n(handshake_port)),
+                ]),
+            ));
+            pairs.push(("detour", s(&shadowtls_ss_tag(&inbound.id))));
+        }
         _ => {
             // trojan | anytls
             pairs.push(("tls", tls_inbound_json(state, inbound)));
@@ -816,6 +1134,49 @@ fn ws_loopback_json(
         ("listen_port", n(port as i64)),
         ("users", arr(users_json_filtered(state, inbound, allowed))),
         ("transport", ws_transport_json(path)),
+    ])
+}
+
+/// Loopback SOCKS inbound receiving XHTTP traffic from the Xray
+/// front; username = user name, password = user UUID, so sing-box
+/// auth_user routing applies exactly as for native inbounds.
+fn socks_loopback_json(
+    state: &State,
+    inbound: &Inbound,
+    tag: &str,
+    port: u16,
+    allowed: Option<&[String]>,
+) -> J {
+    let users: Vec<J> = state
+        .users
+        .iter()
+        .filter(|u| u.active())
+        .filter(|u| allowed.map(|a| a.contains(&u.name)).unwrap_or(true))
+        .filter(|u| !state.effective_routing(u, inbound).members.is_empty())
+        .map(|u| obj(vec![("username", s(&u.name)), ("password", s(&u.uuid))]))
+        .collect();
+    obj(vec![
+        ("type", s("socks")),
+        ("tag", s(tag)),
+        ("listen", s("127.0.0.1")),
+        ("listen_port", n(port as i64)),
+        ("users", arr(users)),
+    ])
+}
+
+/// Loopback Shadowsocks inbound behind a ShadowTLS detour.
+fn shadowtls_ss_json(state: &State, inbound: &Inbound, port: u16) -> J {
+    let method = {
+        let m = inbound.extra.get_str("method");
+        if m.is_empty() { "aes-256-gcm" } else { m }
+    };
+    obj(vec![
+        ("type", s("shadowsocks")),
+        ("tag", s(&shadowtls_ss_tag(&inbound.id))),
+        ("listen", s("127.0.0.1")),
+        ("listen_port", n(port as i64)),
+        ("method", s(method)),
+        ("users", arr(users_json(state, inbound))),
     ])
 }
 
@@ -1111,10 +1472,39 @@ pub fn generate(state: &State) -> J {
     // MTProto runs as an mtg sidecar (services.rs), never in sing-box.
     // Fronted WS inbounds move to loopback (base + per-outbound
     // variants); the Xray front owns their public port.
-    let fronts = ws_front_plan(state);
+    let (fronts, shadowtls_ports) = plan_loopbacks(state);
     let mut inbounds: Vec<J> = Vec::new();
     for inbound in state.inbounds.iter().filter(|i| i.enabled && !i.is_mtproto()) {
+        if inbound.is_shadowtls() {
+            inbounds.push(inbound_json(state, inbound));
+            if let Some((_, port)) =
+                shadowtls_ports.iter().find(|(id, _)| id == &inbound.id)
+            {
+                inbounds.push(shadowtls_ss_json(state, inbound, *port));
+            }
+            continue;
+        }
         match fronts.iter().find(|f| f.inbound_id == inbound.id) {
+            Some(front) if front.kind == "xhttp" => {
+                // Public port is Xray-front-owned; sing-box only sees
+                // the loopback SOCKS inbounds (base + variants).
+                inbounds.push(socks_loopback_json(
+                    state,
+                    inbound,
+                    &socks_tag(&inbound.id),
+                    front.socks_base_port,
+                    None,
+                ));
+                for v in &front.variants {
+                    inbounds.push(socks_loopback_json(
+                        state,
+                        inbound,
+                        &variant_socks_tag(&inbound.id, &v.outbound_id),
+                        v.socks_port,
+                        Some(&v.allowed_users),
+                    ));
+                }
+            }
             Some(front) => {
                 let base_path = if inbound.path.is_empty() {
                     "/".to_string()
@@ -1183,6 +1573,13 @@ pub fn generate(state: &State) -> J {
     // Route rules: auth_user -> effective attachment tag.
     let mut rules: Vec<J> = vec![obj(vec![("action", s("sniff"))])];
     for inbound in state.inbounds.iter().filter(|i| i.enabled && !i.is_mtproto()) {
+        let rule_tag = if inbound.is_xhttp() {
+            socks_tag(&inbound.id)
+        } else if inbound.is_shadowtls() {
+            shadowtls_ss_tag(&inbound.id)
+        } else {
+            inbound_tag(&inbound.id)
+        };
         let mut by_tag: Vec<(String, Vec<String>)> = Vec::new();
         for user in state.users.iter().filter(|u| u.active()) {
             let routing = state.effective_routing(user, inbound);
@@ -1198,20 +1595,22 @@ pub fn generate(state: &State) -> J {
         }
         for (tag, names) in by_tag {
             rules.push(obj(vec![
-                ("inbound", arr(vec![s(&inbound_tag(&inbound.id))])),
+                ("inbound", arr(vec![s(&rule_tag)])),
                 ("auth_user", arr(names.iter().map(|nm| s(nm)).collect())),
                 ("outbound", s(&tag)),
             ]));
         }
     }
-    // WS variant inbounds: allowed users -> exactly that outbound.
+    // WS/XHTTP variant inbounds: allowed users -> exactly that outbound.
     for front in &fronts {
         for v in &front.variants {
+            let tag = if front.kind == "xhttp" {
+                variant_socks_tag(&front.inbound_id, &v.outbound_id)
+            } else {
+                variant_tag(&front.inbound_id, &v.outbound_id)
+            };
             rules.push(obj(vec![
-                (
-                    "inbound",
-                    arr(vec![s(&variant_tag(&front.inbound_id, &v.outbound_id))]),
-                ),
+                ("inbound", arr(vec![s(&tag)])),
                 (
                     "auth_user",
                     arr(v.allowed_users.iter().map(|nm| s(nm)).collect()),
@@ -1584,21 +1983,119 @@ mod tests {
         // Xray front: public port, fallbacks base+variants (bare +
         // ?ed= early-data forms), alpn http/1.1 only.
         let front = wsfront_config(&st).unwrap();
-        let fb = front.get_arr("inbounds")[0].get("settings").unwrap().get_arr("fallbacks");
+        // inbounds[0] is the stats api; the WS front carries a tag.
+        let front_ib = front
+            .get_arr("inbounds")
+            .iter()
+            .find(|i| i.get_str("tag") == "front-ws")
+            .unwrap();
+        let fb = front_ib.get("settings").unwrap().get_arr("fallbacks");
         assert_eq!(fb.len(), 3 * 7);
         assert!(fb.iter().any(|f| f.get_str("path") == p_socks));
         assert!(fb.iter().any(|f| f.get_str("path") == format!("{}?ed=2048", p_socks)));
         assert!(fb.iter().any(|f| f.get_str("path") == "/ws?ed=2048"));
-        let alpn = front.get_arr("inbounds")[0]
+        let alpn = front_ib
             .get("streamSettings").unwrap()
             .get("tlsSettings").unwrap()
             .get_arr("alpn");
         assert_eq!(alpn.len(), 1);
         assert_eq!(alpn[0].as_str(), "http/1.1");
-        assert_eq!(front.get_arr("inbounds")[0].get_i64("port"), 25571);
+        assert_eq!(front_ib.get_i64("port"), 25571);
+        assert!(front.get("stats").is_some());
         // Detach -> path pruned -> regenerated on re-attach.
         st.users[0].outbounds = vec!["direct".into()];
         st.heal_variant_paths();
         assert!(st.inbounds[0].variant_path("socks1").is_none());
+    }
+
+    #[test]
+    fn xhttp_and_shadowtls_generate_and_front() {
+        let mut st = State::default_state();
+        st.users.push(User {
+            id: "u1".into(), name: "x".into(),
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            outbounds: vec!["direct".into(), "socks1".into()],
+            selected_outbound: "direct".into(),
+            ..User::default()
+        });
+        st.outbounds.push(Outbound {
+            id: "socks1".into(), name: "Socks".into(), kind: "socks".into(),
+            host: "127.0.0.1".into(), port: 1080, ..Outbound::default()
+        });
+        st.inbounds.push(Inbound {
+            id: "xh".into(), name: "XH".into(), protocol: "vless-xhttp".into(),
+            port: 25572, path: "/xh".into(), ..Inbound::default()
+        });
+        st.inbounds.push(Inbound {
+            id: "st".into(), name: "ST".into(), protocol: "shadowtls".into(),
+            port: 25573, sni: "www.microsoft.com".into(), ..Inbound::default()
+        });
+        st.inbounds.push(Inbound {
+            id: "any".into(), name: "Any".into(), protocol: "anytls".into(),
+            port: 25574, ..Inbound::default()
+        });
+        st.heal_variant_paths();
+        assert!(st.inbounds[0].variant_path("socks1").is_some());
+        assert!(st.inbounds[1].variant_path("socks1").is_none());
+
+        let plan = front_plan(&st);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].kind, "xhttp");
+        assert_eq!(plan[0].variants.len(), 2);
+        assert!(plan[0].socks_base_port >= 19400);
+
+        let cfg = generate(&st);
+        let inbounds = cfg.get_arr("inbounds");
+        let tags: Vec<&str> = inbounds.iter().map(|i| i.get_str("tag")).collect();
+        // xhttp: socks base + 2 variant socks; shadowtls + ss detour; anytls.
+        for want in ["in-xh-socks", "in-xh-v-direct-socks", "in-xh-v-socks1-socks",
+                     "in-st", "in-st-ss", "in-any"] {
+            assert!(tags.contains(&want), "{:?}", tags);
+        }
+        let st_ib = inbounds.iter().find(|i| i.get_str("tag") == "in-st").unwrap();
+        assert_eq!(st_ib.get_str("type"), "shadowtls");
+        assert_eq!(st_ib.get_i64("version"), 3);
+        assert_eq!(st_ib.get_str("detour"), "in-st-ss");
+        assert_eq!(
+            st_ib.get("handshake").unwrap().get_str("server"),
+            "www.microsoft.com"
+        );
+        assert_eq!(st_ib.get_arr("users")[0].get_str("password"), st.users[0].uuid);
+        let socks_ib = inbounds.iter().find(|i| i.get_str("tag") == "in-xh-socks").unwrap();
+        assert_eq!(socks_ib.get_arr("users")[0].get_str("username"), "x");
+        assert_eq!(socks_ib.get_arr("users")[0].get_str("password"), st.users[0].uuid);
+        let rules = cfg.get("route").unwrap().get_arr("rules");
+        let var_rule = rules.iter().find(|r| {
+            r.get_arr("inbound").iter().any(|i| i.as_str() == "in-xh-v-socks1-socks")
+        }).unwrap();
+        assert_eq!(var_rule.get_str("outbound"), "out-socks1");
+        let st_rule = rules.iter().find(|r| {
+            r.get_arr("inbound").iter().any(|i| i.as_str() == "in-st-ss")
+        }).unwrap();
+        assert_eq!(st_rule.get_str("outbound"), "route-user-u1");
+
+        // Front: public xhttp port, loopback xhttp inbounds with the
+        // real user, socks outbounds into sing-box, stats api.
+        let front = front_config(&st).unwrap();
+        let fibs = front.get_arr("inbounds");
+        let front_ib = fibs.iter().find(|i| i.get_str("tag") == "front-xh").unwrap();
+        assert_eq!(front_ib.get_i64("port"), 25572);
+        let base = fibs.iter().find(|i| i.get_str("tag") == "xh-xh-base").unwrap();
+        assert_eq!(
+            base.get("streamSettings").unwrap().get_str("network"),
+            "xhttp"
+        );
+        assert_eq!(
+            base.get("settings").unwrap().get_arr("clients")[0].get_str("id"),
+            st.users[0].uuid
+        );
+        assert_eq!(
+            base.get("settings").unwrap().get_arr("clients")[0].get_str("email"),
+            "x"
+        );
+        assert!(fibs.iter().any(|i| i.get_str("tag") == "api"
+            && i.get_i64("port") == XRAY_STATS_PORT as i64));
+        let fb = front_ib.get("settings").unwrap().get_arr("fallbacks");
+        assert!(fb.iter().any(|f| f.get_str("path") == "/xh"));
     }
 }

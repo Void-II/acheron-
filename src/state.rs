@@ -77,9 +77,11 @@ pub fn user_public(_state: &State, u: &crate::model::User) -> J {
         ("name", s(&u.name)),
         ("enabled", b(u.enabled)),
         ("expiry_unix", n(u.expiry_unix)),
+        ("expire_at", n(u.expiry_unix)),
         ("expired", b(u.expired())),
         ("traffic_limit_bytes", n(u.traffic_limit_bytes)),
         ("used_bytes", n(u.used_bytes)),
+        ("remaining_bytes", n(u.remaining_bytes())),
         ("traffic_exceeded", b(u.traffic_exceeded())),
         ("sub_enabled", b(u.sub_enabled)),
         ("has_sub_token", b(!u.sub_token.is_empty())),
@@ -198,10 +200,15 @@ pub fn state_public(state: &State) -> J {
     ])
 }
 
-/// Backup document. With `secrets=false` every credential is stripped
-/// (uuids, tokens, passwords, keys, PEMs, WG/OVPN configs); `restore`
-/// regenerates fresh user uuids/tokens, and certs/reality keys are
-/// regenerated on next sync.
+/// Backup archive (v2 since 0.3.0): full state + an explicit certs
+/// section (cert/key PEM + fingerprint per inbound; the same values
+/// also live inside state) + a SHA-256 checksum over the canonical
+/// state JSON, verified on restore. With `secrets=false` every
+/// credential is stripped (uuids, tokens, passwords, keys, PEMs,
+/// WG/OVPN configs) and the checksum covers the masked state;
+/// `restore` regenerates fresh user uuids/tokens, and certs/reality
+/// keys are regenerated on next sync. Secrets belong in the export
+/// file (`backup export --out`), not in API responses.
 pub fn backup_json(state: &State, secrets: bool) -> J {
     let inner = if secrets {
         state.to_json()
@@ -232,18 +239,103 @@ pub fn backup_json(state: &State, secrets: bool) -> J {
         }
         redacted.to_json()
     };
+    let checksum = util::sha256_hex(inner.stringify().as_bytes());
+    let certs: Vec<J> = state
+        .inbounds
+        .iter()
+        .filter(|i| secrets && (!i.cert_pem.is_empty() || !i.cert_key_pem.is_empty()))
+        .map(|i| {
+            obj(vec![
+                ("inbound_id", s(&i.id)),
+                ("cert_pem", s(&i.cert_pem)),
+                ("cert_key_pem", s(&i.cert_key_pem)),
+                ("cert_fingerprint", s(&i.cert_fingerprint)),
+            ])
+        })
+        .collect();
     obj(vec![
-        ("acheron_backup", n(1)),
+        ("acheron_backup", n(2)),
+        ("version", s(env!("CARGO_PKG_VERSION"))),
         ("exported_at", n(util::now_unix())),
         ("secrets", b(secrets)),
+        ("checksum", s(&checksum)),
+        ("certs", arr(certs)),
         ("state", inner),
+    ])
+}
+
+/// Verify a backup document without applying it: archive version,
+/// checksum (when present) and state validation. Returns a report
+/// object; `ok:false` + named `error` on any mismatch.
+pub fn verify_backup(j: &J) -> J {
+    let version = j.get_i64("acheron_backup");
+    let inner = match j.get("state") {
+        Some(v) => v.clone(),
+        None => j.clone(),
+    };
+    let checksum = j.get_str("checksum").to_string();
+    let checksum_ok = if checksum.is_empty() {
+        // v1 / bare-state documents carry no checksum.
+        true
+    } else {
+        util::sha256_hex(inner.stringify().as_bytes()) == checksum
+    };
+    let mut error = String::new();
+    if version > 2 {
+        error = format!(
+            "unsupported backup version {} (this build reads <= 2)",
+            version
+        );
+    } else if !checksum_ok {
+        error = "backup checksum mismatch: archive is corrupted or was edited".to_string();
+    }
+    let mut counts = obj(vec![]);
+    if error.is_empty() {
+        match restore(j) {
+            Ok(st) => {
+                counts = obj(vec![
+                    ("users", n(st.users.len() as i64)),
+                    ("inbounds", n(st.inbounds.len() as i64)),
+                    ("outbounds", n(st.outbounds.len() as i64)),
+                    ("dns_tunnels", n(st.dns_tunnels.len() as i64)),
+                ]);
+            }
+            Err(e) => error = e,
+        }
+    }
+    obj(vec![
+        ("ok", b(error.is_empty())),
+        ("acheron_backup", n(version)),
+        ("version", s(j.get_str("version"))),
+        ("secrets", b(j.get_bool("secrets"))),
+        ("checksum_present", b(!checksum.is_empty())),
+        ("checksum_ok", b(checksum_ok)),
+        ("certs", n(j.get_arr("certs").len() as i64)),
+        ("counts", counts),
+        ("error", s(&error)),
     ])
 }
 
 /// Restore from a backup document (wrapper or bare state object).
 /// Missing ids/uuids/tokens are generated; result is validated.
 pub fn restore(j: &J) -> Result<State, String> {
+    let version = j.get_i64("acheron_backup");
+    if version > 2 {
+        return Err(format!(
+            "unsupported backup version {} (this build reads <= 2)",
+            version
+        ));
+    }
     let inner = j.get("state").unwrap_or(j);
+    let checksum = j.get_str("checksum");
+    if !checksum.is_empty()
+        && util::sha256_hex(inner.stringify().as_bytes()) != checksum
+    {
+        return Err(
+            "backup checksum mismatch: archive is corrupted or was edited; refusing to restore"
+                .to_string(),
+        );
+    }
     let mut state = State::from_json(inner);
 
     let mut used_ids: Vec<String> = Vec::new();
@@ -301,6 +393,21 @@ pub fn restore(j: &J) -> Result<State, String> {
     }
     if state.outbounds.is_empty() {
         state.outbounds = State::default_state().outbounds;
+    }
+    // Explicit certs section wins over whatever state carried.
+    for cert in j.get_arr("certs") {
+        let id = cert.get_str("inbound_id");
+        if let Some(i) = state.inbounds.iter_mut().find(|i| i.id == id) {
+            if !cert.get_str("cert_pem").is_empty() {
+                i.cert_pem = cert.get_str("cert_pem").to_string();
+            }
+            if !cert.get_str("cert_key_pem").is_empty() {
+                i.cert_key_pem = cert.get_str("cert_key_pem").to_string();
+            }
+            if !cert.get_str("cert_fingerprint").is_empty() {
+                i.cert_fingerprint = cert.get_str("cert_fingerprint").to_string();
+            }
+        }
     }
     // Old backups migrate in from_json; re-heal after id generation.
     state.heal_routing();
@@ -374,5 +481,21 @@ mod tests {
         let full = restore(&backup_json(&st, true)).unwrap();
         assert_eq!(full.users[0].uuid, st.users[0].uuid);
         assert_eq!(full.api_token, "api-secret");
+        assert_eq!(full.inbounds[0].cert_pem, "PEM");
+
+        // v2 archive: version + checksum + certs; tampering is named.
+        let archive = backup_json(&st, true);
+        assert_eq!(archive.get_i64("acheron_backup"), 2);
+        assert_eq!(archive.get_str("checksum").len(), 64);
+        assert_eq!(archive.get_arr("certs").len(), 1);
+        assert!(verify_backup(&archive).get_bool("ok"));
+        let mut tampered = archive.clone();
+        let mut inner = tampered.get("state").cloned().unwrap();
+        inner.set("public_host", s("evil.example.com"));
+        tampered.set("state", inner);
+        let verdict = verify_backup(&tampered);
+        assert!(!verdict.get_bool("ok"));
+        assert!(verdict.get_str("error").contains("checksum"));
+        assert!(restore(&tampered).unwrap_err().contains("checksum"));
     }
 }

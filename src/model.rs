@@ -23,10 +23,12 @@ pub const PROTOCOLS: &[&str] = &[
     "vless-reality",
     "vless-ws",
     "vless-grpc",
+    "vless-xhttp",
     "vmess-ws",
     "vmess-tcp",
     "trojan",
     "shadowsocks",
+    "shadowtls",
     "anytls",
     "hysteria2",
     "tuic",
@@ -146,6 +148,15 @@ impl User {
     pub fn expired(&self) -> bool {
         self.expiry_unix > 0 && self.expiry_unix <= util::now_unix()
     }
+    /// Bytes left before the limit (0 = unlimited or exhausted;
+    /// distinguish via traffic_limit_bytes).
+    pub fn remaining_bytes(&self) -> i64 {
+        if self.traffic_limit_bytes > 0 {
+            (self.traffic_limit_bytes - self.used_bytes).max(0)
+        } else {
+            0
+        }
+    }
     pub fn traffic_exceeded(&self) -> bool {
         self.traffic_limit_bytes > 0 && self.used_bytes >= self.traffic_limit_bytes
     }
@@ -177,7 +188,11 @@ impl User {
             name: j.get_str("name").to_string(),
             uuid: j.get_str("uuid").to_string(),
             enabled: j.get("enabled").map(|v| v.as_bool()).unwrap_or(d.enabled),
-            expiry_unix: j.get_i64("expiry_unix"),
+            // expire_at is the panel-facing alias of expiry_unix.
+            expiry_unix: {
+                let v = j.get_i64("expiry_unix");
+                if v != 0 { v } else { j.get_i64("expire_at") }
+            },
             traffic_limit_bytes: j.get_i64("traffic_limit_bytes"),
             used_bytes: j.get_i64("used_bytes"),
             sub_enabled: j
@@ -245,10 +260,24 @@ impl Default for Inbound {
 
 impl Inbound {
     pub fn needs_tls(&self) -> bool {
+        // shadowtls needs no cert of ours: the handshake fronts a real
+        // site (sni) and auth is the per-user password.
         matches!(
             self.protocol.as_str(),
-            "vless-ws" | "vless-grpc" | "vmess-ws" | "trojan" | "anytls" | "hysteria2" | "tuic"
+            "vless-ws" | "vless-grpc" | "vless-xhttp" | "vmess-ws" | "trojan"
+                | "anytls" | "hysteria2" | "tuic"
         )
+    }
+    pub fn is_xhttp(&self) -> bool {
+        self.protocol == "vless-xhttp"
+    }
+    pub fn is_shadowtls(&self) -> bool {
+        self.protocol == "shadowtls"
+    }
+    /// Protocols with random-path per-outbound variants (path demux
+    /// in the Xray front): WS and XHTTP. Same stored variant_paths.
+    pub fn has_path_variants(&self) -> bool {
+        self.is_ws() || self.is_xhttp()
     }
     pub fn is_mtproto(&self) -> bool {
         self.protocol == "mtproto"
@@ -1017,6 +1046,14 @@ impl State {
                         i.sni = DEFAULT_FRONT_SNI.to_string();
                     }
                 }
+                "shadowtls" => {
+                    // Handshake front domain: a real site, never ours.
+                    let mut b: Vec<&str> = banned.iter().map(|s| s.as_str()).collect();
+                    b.push(&i.host);
+                    if !valid_front_domain(&i.sni, &b) {
+                        i.sni = DEFAULT_FRONT_SNI.to_string();
+                    }
+                }
                 "mtproto" => {
                     if !valid_front_domain(&i.sni, &[]) {
                         i.sni = DEFAULT_FRONT_SNI.to_string();
@@ -1039,7 +1076,7 @@ impl State {
         }
     }
 
-    /// Generate/prune stored random WS variant paths
+    /// Generate/prune stored random WS/XHTTP variant paths
     /// (extra.variant_paths[outbound_id] = "/<random>"). One stable path
     /// per (WS inbound, outbound) for every outbound attached to any
     /// user or inbound (plus `direct`, the implicit default); generated
@@ -1068,7 +1105,7 @@ impl State {
             }
         }
         for i in &mut self.inbounds {
-            if !i.is_ws() {
+            if !i.has_path_variants() {
                 if i.extra.get("variant_paths").is_some() {
                     i.extra.set("variant_paths", J::Obj(Vec::new()));
                 }
@@ -1260,6 +1297,7 @@ impl State {
                 9050..=9149 => Some("tor socks range"),
                 18081..=18180 => Some("psiphon socks range"),
                 19090 => Some("clash api"),
+                19094 => Some("xray stats api"),
                 19100..=19399 => Some("helper socks range"),
                 _ => None,
             }

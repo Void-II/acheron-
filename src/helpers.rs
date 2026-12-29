@@ -39,7 +39,10 @@ pub struct HelperDef {
 pub const HELPERS: &[HelperDef] = &[
     HelperDef {
         name: "sing-box",
-        version: "1.11.15",
+        // 1.13.8: AnyTLS inbound landed in 1.12 (1.11.15 rejects the
+        // whole config with "unknown inbound type: anytls"); ShadowTLS
+        // v3 + detour verified live against this pin 2026-12-29.
+        version: "1.13.8",
         bin: "sing-box",
         url: "https://github.com/SagerNet/sing-box/releases/download/v{version}/sing-box-{version}-linux-{arch}.tar.gz",
         archive: "tar.gz",
@@ -1128,6 +1131,16 @@ pub fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
     }
+    // Zombie children of the long-lived serve process stay in /proc
+    // forever (nobody wait()s them); state Z is dead, not running —
+    // otherwise the watchdog sees a crashed core as healthy.
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        if let Some(rest) = stat.rsplit(')').next() {
+            let state = rest.trim_start().chars().next().unwrap_or('?');
+            return state != 'Z' && state != 'X';
+        }
+        return true;
+    }
     if Path::new(&format!("/proc/{}", pid)).exists() {
         return true;
     }
@@ -1188,8 +1201,13 @@ pub fn spawn_detached(key: &str, program: &Path, args: &[String], envs: &[(&str,
     }
     // Detach from our process group where setsid exists, so terminal close /
     // panel restart does not take helpers down with it.
-    let child = if Path::new("/usr/bin/setsid").exists() || Path::new("/bin/setsid").exists() {
-        let mut c = Command::new("setsid");
+    // Absolute setsid path: a bare PATH (sandbox install sim) must
+    // not turn every spawn into ENOENT.
+    let setsid = ["/usr/bin/setsid", "/bin/setsid"]
+        .iter()
+        .find(|p| Path::new(p).exists());
+    let child = if let Some(setsid) = setsid {
+        let mut c = Command::new(setsid);
         c.arg(program).args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(

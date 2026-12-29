@@ -16,6 +16,7 @@
 
 use crate::dns;
 use crate::helpers;
+use crate::ports;
 use crate::http;
 use crate::json::{arr, b, n, obj, s, J};
 use crate::model::{DnsTunnel, Inbound, Outbound, Profile, State, User};
@@ -29,8 +30,9 @@ use std::io::Read;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const INBOUND_PROTOCOLS: &[&str] = &[
-    "vless-reality", "vless-ws", "vless-grpc", "vmess-ws", "vmess-tcp",
-    "trojan", "shadowsocks", "anytls", "hysteria2", "tuic", "mtproto",
+    "vless-reality", "vless-ws", "vless-grpc", "vless-xhttp", "vmess-ws",
+    "vmess-tcp", "trojan", "shadowsocks", "shadowtls", "anytls",
+    "hysteria2", "tuic", "mtproto",
 ];
 const OUTBOUND_KINDS: &[&str] = &[
     "direct", "socks", "http", "wireguard", "awg", "openvpn", "xray",
@@ -177,8 +179,16 @@ fn resolve_outbound(outbounds: &[Outbound], v: &str) -> String {
 
 // ---------- mutation finish: validate + save + sync ----------
 
+fn validation_err(e: String) -> ApiErr {
+    if e.contains("port conflict") {
+        ApiErr::new("port_conflict", e)
+    } else {
+        ApiErr::new("validation", e)
+    }
+}
+
 fn finish(st: &State, mut result: J) -> R {
-    st.validate().map_err(|e| ApiErr::new("validation", e))?;
+    st.validate().map_err(validation_err)?;
     // Capture the config the running sing-box was started with, so a
     // changed config restarts it below instead of leaving a stale
     // core serving the old users/attachments (variants then 404
@@ -218,7 +228,7 @@ fn finish(st: &State, mut result: J) -> R {
     Ok(result)
 }
 fn save_only(st: &State) -> Result<(), ApiErr> {
-    st.validate().map_err(|e| ApiErr::new("validation", e))?;
+    st.validate().map_err(validation_err)?;
     state::save(st)?;
     Ok(())
 }
@@ -229,8 +239,11 @@ fn user_full(u: &User) -> J {
     obj(vec![
         ("id", s(&u.id)), ("name", s(&u.name)), ("uuid", s(&u.uuid)),
         ("enabled", b(u.enabled)), ("expiry_unix", n(u.expiry_unix)),
+        ("expire_at", n(u.expiry_unix)),
         ("traffic_limit_bytes", n(u.traffic_limit_bytes)),
-        ("used_bytes", n(u.used_bytes)), ("sub_enabled", b(u.sub_enabled)),
+        ("used_bytes", n(u.used_bytes)),
+        ("remaining_bytes", n(u.remaining_bytes())),
+        ("sub_enabled", b(u.sub_enabled)),
         ("sub_token", s(&u.sub_token)),
         ("outbounds", arr(u.outbounds.iter().map(|o| s(o)).collect())),
         ("selected_outbound", s(&u.selected_outbound)),
@@ -374,7 +387,9 @@ fn apply_user(outbounds: &[Outbound], u: &mut User, p: &J) {
     if let Some(v) = pstr_any(p, &["uuid"]) { u.uuid = v; }
     if let Some(v) = pbool_any(p, &["enabled", "enable"]) { u.enabled = v; }
     if pbool_any(p, &["disable"]) == Some(true) { u.enabled = false; }
-    if let Some(v) = pi64_any(p, &["expiry_unix", "expiry"]) { u.expiry_unix = v; }
+    if let Some(v) = pi64_any(p, &["expiry_unix", "expire_at", "expiry"]) {
+        u.expiry_unix = v;
+    }
     if let Some(days) = pi64_any(p, &["expiry_days", "days"]) {
         u.expiry_unix = if days > 0 { util::now_unix() + days * 86400 } else { 0 };
     }
@@ -411,6 +426,13 @@ fn apply_inbound(outbounds: &[Outbound], i: &mut Inbound, p: &J) {
     }
     if pbool_any(p, &["regenerate_secret", "rotate_secret"]) == Some(true) {
         i.extra.set("mtproto_secret", s(""));
+    }
+    // Protocol extras as flat fields (also accepted inside extra{}):
+    // xhttp mode, shadowsocks/shadowtls method, shadowtls handshake.
+    if let Some(v) = pstr_any(p, &["mode"]) { i.extra.set("mode", s(&v)); }
+    if let Some(v) = pstr_any(p, &["method"]) { i.extra.set("method", s(&v)); }
+    if let Some(v) = pi64_any(p, &["handshake_port"]) {
+        i.extra.set("handshake_port", n(v));
     }
 }
 fn apply_outbound(o: &mut Outbound, p: &J) {
@@ -562,9 +584,50 @@ pub fn dispatch(words: &[String], p: &J) -> R {
                 ))
             }
         }
+        ["ports"] => Ok(ok(vec![("ports", ports::port_map(&state::load()))])),
+        ["ports", sub] => cmd_ports(sub, p),
+        ["bootstrap"] | ["setup"] => cmd_bootstrap(p),
+        ["watchdog"] | ["watchdog", "status"] => {
+            let st = state::load();
+            Ok(ok(vec![("watchdog", crate::watchdog::status(&st))]))
+        }
+        ["watchdog", "tick"] => Ok(wrap("watchdog", crate::watchdog::tick())),
+        ["usage"] | ["usage", "status"] => {
+            let st = state::load();
+            Ok(ok(vec![
+                (
+                    "users",
+                    arr(st
+                        .users
+                        .iter()
+                        .map(|u| {
+                            merge(
+                                obj(vec![("id", s(&u.id)), ("name", s(&u.name))]),
+                                crate::usage::user_usage_json(u),
+                            )
+                        })
+                        .collect()),
+                ),
+                ("limitation", s(crate::usage::LIMITATION)),
+            ]))
+        }
+        ["usage", "sync"] => {
+            let mut st = state::load();
+            Ok(wrap("usage", crate::usage::poll(&mut st)))
+        }
         ["backup"] => {
             let st = state::load();
             Ok(ok(vec![("backup", state::backup_json(&st, secrets))]))
+        }
+        ["backup", "export"] => cmd_backup_export(p),
+        ["backup", "verify"] => {
+            let src = unwrap_payload(p, "backup").clone();
+            let mut src = src;
+            if let J::Obj(pairs) = &mut src {
+                pairs.retain(|(k, _)| !matches!(k.as_str(),
+                    "_pos" | "secrets" | "stdin" | "file"));
+            }
+            Ok(wrap("backup", state::verify_backup(&src)))
         }
         ["restore"] => {
             let src = unwrap_payload(p, "backup").clone();
@@ -574,12 +637,361 @@ pub fn dispatch(words: &[String], p: &J) -> R {
                 pairs.retain(|(k, _)| !matches!(k.as_str(),
                     "_pos" | "secrets" | "stdin" | "file"));
             }
-            let st = state::restore(&src).map_err(ApiErr::from)?;
+            let st = state::restore(&src).map_err(|e| {
+                if e.contains("checksum") {
+                    ApiErr::new("checksum_mismatch", e)
+                } else {
+                    ApiErr::from(e)
+                }
+            })?;
             finish(&st, ok(vec![("restored", b(true))]))
         }
         _ => Err(ApiErr::new("unknown_command",
             format!("unknown command: {} (try: acheron help)", words.join(" ")))),
     }
+}
+
+
+// ---------- ports / bootstrap / backup export (0.3.0) ----------
+
+fn cmd_ports(sub: &str, p: &J) -> R {
+    let st = state::load();
+    match sub {
+        "list" | "map" | "status" => Ok(ok(vec![("ports", ports::port_map(&st))])),
+        "suggest" => {
+            let count = pi64_any(p, &["count", "n"]).unwrap_or(3).clamp(1, 64) as usize;
+            let start = pi64_any(p, &["start"]).unwrap_or(0).clamp(0, 65535) as u16;
+            let suggested = ports::suggest(&st, count, start);
+            Ok(ok(vec![
+                (
+                    "suggested",
+                    arr(suggested.iter().map(|v| n(*v as i64)).collect()),
+                ),
+                ("ports", ports::port_map(&st)),
+            ]))
+        }
+        "check" => {
+            let port = pi64_any(p, &["port"])
+                .or_else(|| pos(p, 0).and_then(|v| v.parse::<i64>().ok()))
+                .filter(|v| (1..=65535).contains(v))
+                .ok_or_else(|| ApiErr::invalid("port required (1-65535)"))?;
+            Ok(ok(vec![("check", ports::check(&st, port as u16))]))
+        }
+        "reassign" => {
+            // ports reassign <inbound> [--port N | --auto] [--force]
+            // No port given: move only when the current port conflicts
+            // (owned/reserved/listening by someone else).
+            let mut st = st;
+            let i = inbound_idx(&st, &req_key(p, "inbound")?)?;
+            let current = st.inbounds[i].port;
+            let requested = pi64_any(p, &["port"]).filter(|v| *v > 0);
+            let force = p.get_bool("force") || p.get_bool("auto");
+            let target: u16 = match requested {
+                Some(v) => {
+                    if !(1..=65535).contains(&v) {
+                        return Err(ApiErr::invalid(format!("port out of range: {}", v)));
+                    }
+                    let v = v as u16;
+                    if v != current {
+                        let mut probe = st.clone();
+                        probe.inbounds[i].port = 0;
+                        let verdict = ports::check(&probe, v);
+                        if !verdict.get_bool("free") {
+                            return Err(ApiErr::new(
+                                "port_conflict",
+                                format!(
+                                    "port conflict: inbound '{}' cannot move to {}: {}",
+                                    st.inbounds[i].name,
+                                    v,
+                                    verdict.get_str("reason")
+                                ),
+                            ));
+                        }
+                    }
+                    v
+                }
+                None => {
+                    let mut probe = st.clone();
+                    probe.inbounds[i].port = 0;
+                    let verdict = ports::check(&probe, current);
+                    if verdict.get_bool("free") && !force {
+                        return Ok(ok(vec![
+                            ("inbound", s(&st.inbounds[i].id)),
+                            ("port", n(current as i64)),
+                            ("changed", b(false)),
+                            ("note", s("current port is free; pass --port N or --force to move")),
+                            ("ports", ports::port_map(&st)),
+                        ]));
+                    }
+                    ports::suggest(&probe, 1, 0).first().copied().ok_or_else(|| {
+                        ApiErr::new("port_conflict", "no free port available to reassign")
+                    })?
+                }
+            };
+            st.inbounds[i].port = target;
+            let id = st.inbounds[i].id.clone();
+            let mut r = finish(
+                &st,
+                ok(vec![
+                    ("inbound", s(&id)),
+                    ("previous_port", n(current as i64)),
+                    ("port", n(target as i64)),
+                    ("changed", b(target != current)),
+                ]),
+            )?;
+            let healed = state::load();
+            set(&mut r, "ports", ports::port_map(&healed));
+            Ok(r)
+        }
+        _ => Err(unknown_sub("ports", sub)),
+    }
+}
+
+/// Default setup: WS + Reality inbounds (+ optional MTProto), one
+/// user, direct outbound attached+selected, auto ports avoiding
+/// SSH/panel/listening sockets, sub ready. Idempotent: existing
+/// pieces (by protocol / user name) are kept, only missing ones are
+/// created, so re-running after a partial setup completes it.
+/// Payload: {host|public_host, user_name, ws_port, reality_port,
+/// mtproto:bool, mtproto_port, sni, path, start:bool=true}.
+fn cmd_bootstrap(p: &J) -> R {
+    let mut st = state::load();
+    let host = pstr_any(p, &["host", "public_host"]).unwrap_or_default();
+    if !host.is_empty() {
+        st.settings.host = host.clone();
+        st.public_host = host;
+    }
+    if let Some(v) = pstr_any(p, &["sni"]) {
+        if !v.is_empty() {
+            st.settings.sni = v;
+        }
+    }
+    let mut created: Vec<String> = Vec::new();
+    let mut existing: Vec<String> = Vec::new();
+
+    // User (default "user").
+    let user_name = pstr_any(p, &["user_name", "user", "name"])
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "user".to_string());
+    let user_id = match st.find_user(&user_name) {
+        Some(u) => {
+            existing.push(format!("user:{}", u.id));
+            u.id.clone()
+        }
+        None => {
+            let ids: Vec<String> = st.users.iter().map(|u| u.id.clone()).collect();
+            let u = User {
+                id: unique_id(&ids, "", &user_name),
+                name: user_name.clone(),
+                uuid: util::uuid4(),
+                sub_token: util::rand_hex(16),
+                created: util::now_unix(),
+                ..User::default()
+            };
+            let id = u.id.clone();
+            st.users.push(u);
+            created.push(format!("user:{}", id));
+            id
+        }
+    };
+
+    // Inbounds: WS + Reality (+ MTProto when asked).
+    let want_mtproto = pbool_any(p, &["mtproto", "with_mtproto"]).unwrap_or(false);
+    let mut plan: Vec<(&str, &str, Option<i64>)> = vec![
+        ("vless-ws", "WS", pi64_any(p, &["ws_port"])),
+        ("vless-reality", "Reality", pi64_any(p, &["reality_port"])),
+    ];
+    if want_mtproto {
+        plan.push(("mtproto", "MTProto", pi64_any(p, &["mtproto_port"])));
+    }
+    for (protocol, name, requested) in plan {
+        if let Some(i) = st.inbounds.iter().find(|i| i.protocol == protocol) {
+            existing.push(format!("inbound:{}:{}", i.id, i.port));
+            continue;
+        }
+        let port = match requested.filter(|v| *v > 0) {
+            Some(v) => {
+                if !(1..=65535).contains(&v) {
+                    return Err(ApiErr::invalid(format!("{} port out of range: {}", protocol, v)));
+                }
+                let verdict = ports::check(&st, v as u16);
+                if !verdict.get_bool("free") {
+                    return Err(ApiErr::new(
+                        "port_conflict",
+                        format!(
+                            "port conflict: bootstrap {} port {}: {}",
+                            protocol,
+                            v,
+                            verdict.get_str("reason")
+                        ),
+                    ));
+                }
+                v as u16
+            }
+            None => ports::suggest(&st, 1, 0).first().copied().ok_or_else(|| {
+                ApiErr::new("port_conflict", "no free port available for bootstrap")
+            })?,
+        };
+        let ids: Vec<String> = st.inbounds.iter().map(|i| i.id.clone()).collect();
+        let mut ib = Inbound {
+            id: unique_id(&ids, "", name),
+            name: name.to_string(),
+            protocol: protocol.to_string(),
+            port,
+            enabled: true,
+            sni: if matches!(protocol, "vless-reality" | "mtproto") {
+                String::new()
+            } else {
+                st.settings.sni.clone()
+            },
+            path: if protocol == "vless-ws" {
+                pstr_any(p, &["path"]).filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "/ws".to_string())
+            } else {
+                String::new()
+            },
+            host: st.settings.host.clone(),
+            outbounds: vec!["direct".to_string()],
+            selected_outbound: "direct".to_string(),
+            ..Inbound::default()
+        };
+        apply_inbound(&st.outbounds, &mut ib, &obj(vec![]));
+        created.push(format!("inbound:{}:{}", ib.id, ib.port));
+        st.inbounds.push(ib);
+    }
+    st.heal_inbounds();
+    // Ensure core helpers before the first sync so Reality keys are
+    // generated and the front can start in the same pass (bare
+    // sandbox: nothing is downloaded yet). Failures are named in
+    // the result; state is still created.
+    let mut helper_errors: Vec<String> = Vec::new();
+    if pbool_any(p, &["start"]).unwrap_or(true) {
+        for helper in ["sing-box", "xray"] {
+            if let Err(e) = helpers::ensure_helper(helper) {
+                helper_errors.push(format!("{}: {}", helper, e));
+            }
+        }
+        if want_mtproto {
+            if let Err(e) = helpers::ensure_helper("mtg") {
+                helper_errors.push(format!("mtg: {}", e));
+            }
+        }
+    }
+    let mut r = finish(
+        &st,
+        ok(vec![
+            (
+                "bootstrap",
+                obj(vec![
+                    ("created", arr(created.iter().map(|v| s(v)).collect())),
+                    ("existing", arr(existing.iter().map(|v| s(v)).collect())),
+                ]),
+            ),
+        ]),
+    )?;
+    // Start the core so the sub is actually usable (finish() only
+    // reconciles a running core). Failures are named, not hidden.
+    let healed = state::load();
+    if pbool_any(p, &["start"]).unwrap_or(true) {
+        let start_result = if helpers::is_running("singbox") {
+            obj(vec![("ok", b(true)), ("note", s("already running"))])
+        } else {
+            match services::start_singbox() {
+                Ok(j) => j,
+                Err(e) => obj(vec![("ok", b(false)), ("error", s(&e))]),
+            }
+        };
+        if !start_result.get_bool("ok") {
+            set(&mut r, "ok", b(false));
+        }
+        set(&mut r, "singbox_start", start_result);
+        set(&mut r, "wsfront", services::sync_wsfront(&healed));
+    }
+    let healed = state::load();
+    if let Some(u) = healed.find_user(&user_id) {
+        set(&mut r, "user", state::user_public(&healed, u));
+        // Sub ready: token + path for the panel to hand out.
+        set(&mut r, "sub_token", s(&u.sub_token));
+        set(&mut r, "sub_path", s(&format!("/sub/{}", u.sub_token)));
+        set(&mut r, "usage", crate::usage::user_usage_json(u));
+    }
+    set(
+        &mut r,
+        "inbounds",
+        arr(healed
+            .inbounds
+            .iter()
+            .map(|i| state::inbound_public(&healed, i))
+            .collect()),
+    );
+    set(&mut r, "ports", ports::port_map(&healed));
+    if !helper_errors.is_empty() {
+        set(
+            &mut r,
+            "helper_errors",
+            arr(helper_errors.iter().map(|e| s(e)).collect()),
+        );
+        set(&mut r, "ok", b(false));
+    }
+    Ok(r)
+}
+
+/// backup export [--out path]: write the full archive (secrets
+/// included) to a 0600 file; the API result carries only path,
+/// checksum and counts — secrets stay in the file.
+fn cmd_backup_export(p: &J) -> R {
+    let st = state::load();
+    let archive = state::backup_json(&st, true);
+    let out = pstr_any(p, &["out", "path"]).filter(|v| !v.is_empty());
+    let path = match out {
+        Some(v) => std::path::PathBuf::from(v),
+        None => util::home_dir()
+            .join("backups")
+            .join(format!("acheron-backup-{}.json", util::now_unix())),
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ApiErr::new("io", format!("create {}: {}", parent.display(), e)))?;
+        }
+    }
+    let text = archive.pretty();
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&path)
+            .map_err(|e| ApiErr::new("io", format!("write {}: {}", path.display(), e)))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| ApiErr::new("io", format!("write {}: {}", path.display(), e)))?;
+    }
+    Ok(ok(vec![
+        ("path", s(&path.display().to_string())),
+        ("bytes", n(text.len() as i64)),
+        ("acheron_backup", n(2)),
+        ("version", s(VERSION)),
+        ("checksum", s(archive.get_str("checksum"))),
+        ("secrets", b(true)),
+        ("certs", n(archive.get_arr("certs").len() as i64)),
+        (
+            "counts",
+            obj(vec![
+                ("users", n(st.users.len() as i64)),
+                ("inbounds", n(st.inbounds.len() as i64)),
+                ("outbounds", n(st.outbounds.len() as i64)),
+            ]),
+        ),
+        (
+            "note",
+            s("archive contains secrets; keep the file private, restore with: acheron api restore --file <path>"),
+        ),
+    ]))
 }
 
 fn cmd_status() -> R {
@@ -606,6 +1018,8 @@ fn cmd_status() -> R {
         ("mtproto", arr(st.inbounds.iter().filter(|i| i.is_mtproto())
             .map(|i| services::mtproto_status(&st, i)).collect())),
         ("dns", arr(dns_status)),
+        ("ports", ports::port_map(&st)),
+        ("watchdog", crate::watchdog::status(&st)),
     ]))
 }
 
@@ -655,6 +1069,12 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
             let removed = st.users.remove(i);
             finish(&st, ok(vec![("removed", s(&removed.id))]))
         }
+        "reset-usage" | "reset_usage" => {
+            let i = user_idx(&st, &req_key(p, "user")?)?;
+            st.users[i].used_bytes = 0;
+            let out = view(&st, &st.users[i]);
+            finish(&st, ok(vec![("user", out)]))
+        }
         _ => Err(unknown_sub("users", sub)),
     }
 }
@@ -673,8 +1093,16 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
             let protocol = pstr_any(src, &["protocol"])
                 .unwrap_or_else(|| "vless-reality".to_string());
             check_in(&protocol, INBOUND_PROTOCOLS, "protocol")?;
-            let port = pi64_any(src, &["port"])
-                .ok_or_else(|| ApiErr::invalid("inbound port required"))?;
+            // Port omitted / 0 / "auto": suggest a free one avoiding
+            // SSH/panel/inbounds/listening sockets.
+            let port = match pi64_any(src, &["port"]) {
+                Some(v) if v > 0 => v,
+                _ => ports::suggest(&st, 1, 0).first().map(|p| *p as i64)
+                    .ok_or_else(|| ApiErr::new(
+                        "port_conflict",
+                        "no free port available to auto-assign",
+                    ))?,
+            };
             let name = pstr_any(src, &["name"]).or_else(|| pos(p, 0))
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| format!("{}-{}", protocol, port));
@@ -715,7 +1143,17 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
         "edit" | "enable" | "disable" => {
             let i = inbound_idx(&st, &req_key(p, "inbound")?)?;
             let src = unwrap_payload(p, "inbound").clone();
+            let auto_port = src.get_str("port") == "auto"
+                || p.get_bool("auto_port");
             apply_inbound(&st.outbounds, &mut st.inbounds[i], &src);
+            if auto_port {
+                // Suggest against state without this inbound's old port.
+                let mut probe = st.clone();
+                probe.inbounds[i].port = 0;
+                if let Some(free) = ports::suggest(&probe, 1, 0).first() {
+                    st.inbounds[i].port = *free;
+                }
+            }
             if sub == "enable" { st.inbounds[i].enabled = true; }
             if sub == "disable" { st.inbounds[i].enabled = false; }
             check_in(&st.inbounds[i].protocol, INBOUND_PROTOCOLS, "protocol")?;
@@ -913,6 +1351,11 @@ fn cmd_sub(sub: &str, p: &J) -> R {
             Ok(ok(vec![
                 ("user", s(&user.id)), ("format", s(&format)),
                 ("content", s(&content)), ("links", arr(links)),
+                ("usage", crate::usage::user_usage_json(&user)),
+                (
+                    "subscription_userinfo",
+                    s(&crate::usage::subscription_userinfo(&user)),
+                ),
             ]))
         }
         "check" => {
@@ -1097,6 +1540,7 @@ const BOOL_FLAGS: &[&str] = &[
     "secrets", "stdin", "check", "help", "show_config", "show-config",
     "rotate_token", "rotate_uuid", "append_profiles", "force",
     "regenerate_secret", "rotate_secret",
+    "mtproto", "with_mtproto", "auto", "auto_port", "start",
 ];
 const STRING_FLAGS: &[&str] = &[
     "name", "id", "uuid", "sub_token", "token", "host", "sni", "path",
@@ -1108,7 +1552,7 @@ const STRING_FLAGS: &[&str] = &[
     "routing_mode", "strategy", "service", "user", "key",
     "mode", "hostname", "cert_pem", "cert_key_pem", "cert_fingerprint",
     "mtproto_secret", "domain",
-    "file", "json",
+    "file", "json", "out", "user_name", "mode", "method",
 ];
 
 fn flag_value(key: &str, raw: &str) -> J {
@@ -1330,7 +1774,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.2.5 — CLI/API-only server panel (sing-box core)
+acheron 0.3.0 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output
@@ -1339,8 +1783,17 @@ Usage:
 
 Commands:
   status | health | version | sync [--show-config] | help
+  bootstrap [--host H] [--user-name N] [--ws-port N] [--reality-port N]
+        [--mtproto] [--mtproto-port N] [--start false]
+        default setup: WS+Reality (+MTProto) + user + direct, auto
+        ports avoiding SSH/panel/listening, sub ready; idempotent
+  ports [list] | ports suggest [--count N] [--start N]
+        | ports check <port> | ports reassign <inbound> [--port N|--force]
+  watchdog [status] | watchdog tick
+  usage [status] | usage sync     (poll clash_api/xray counters)
   users list|get|add|edit|remove [id-or-name] [--name N] [--expiry-unix T]
-        [--traffic-limit-bytes N] [--enabled true|false]
+        [--traffic-limit-bytes N] [--expire-at T] [--enabled true|false]
+        users reset-usage <id>
         [--rotate-token] [--rotate-uuid] [--secrets]
         attach outbounds directly (no groups):
         --json '{\"outbounds\":[\"direct\",\"socks1\"],\"selected_outbound\":\"socks1\",\"routing_mode\":\"selector\"}'
@@ -1351,8 +1804,14 @@ Commands:
         [--service-name S] [--host H]
         attach: --json '{\"outbounds\":[\"direct\"],\"selected_outbound\":\"direct\",\"routing_mode\":\"selector\"}'
         (user attachment wins over inbound; empty inbound attachment = direct)
-        protocols: vless-reality vless-ws vless-grpc vmess-ws vmess-tcp
-                   trojan shadowsocks anytls hysteria2 tuic mtproto
+        protocols: vless-reality vless-ws vless-grpc vless-xhttp vmess-ws
+                   vmess-tcp trojan shadowsocks shadowtls anytls
+                   hysteria2 tuic mtproto
+        port omitted/0/auto = auto-assign free port
+        vless-xhttp: Xray front, random-path variants + CF twin
+                   (mode auto/stream-up; packet-up unsupported)
+        shadowtls: sing-box v3, sni=handshake front domain
+                   (default www.microsoft.com), no variants
         mtproto: fake-TLS via mtg sidecar; sni=front domain (default
                    www.microsoft.com), secret auto-generated, tg_link in
                    list/get; [--regenerate-secret] rotates it
@@ -1377,7 +1836,10 @@ Commands:
   services [status] | services start|stop|restart <service>
         | services nuclear-stop | services nuclear-start
   update [--check] [--force]   (zero-setup defaults; --force reinstalls same/older)
-  backup [--secrets]        restore --stdin | --json '{...}' | --file path
+  backup [--secrets] | backup export [--out path] | backup verify --file path
+        restore --stdin | --json '{...}' | --file path
+        export writes the full archive (secrets, certs, checksum)
+        to a 0600 file; restore verifies the checksum
 
 Payloads: --json '<obj>' / --stdin / --file path give partial objects for
 create/edit/import/restore; --key value flags override payload fields.
