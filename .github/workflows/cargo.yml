@@ -1,19 +1,45 @@
 name: release
+
+# Publish acheron-linux-x86_64 to release v<Cargo.toml version> on every
+# push to main and on v* tags. Tag is derived from Cargo.toml, never
+# hardcoded; re-running for the same version updates the existing release
+# asset. Note: pushing workflow files may be blocked for some tokens —
+# if so, add this file manually via the GitHub web UI.
 on:
-  workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
+
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - run: cp target/release/acheron acheron-linux-x86_64
-      - uses: softprops/action-gh-release@v2
+      - name: Derive version from Cargo.toml
+        id: ver
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build release binary
+        run: |
+          cargo test --release
+          cargo build --release
+          cp target/release/acheron acheron-linux-x86_64
+          ./acheron-linux-x86_64 --version
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Acheron ${{ steps.ver.outputs.tag }}
           files: acheron-linux-x86_64
+          fail_on_unmatched_files: true
