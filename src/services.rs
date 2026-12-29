@@ -10,7 +10,7 @@
 use crate::dns;
 use crate::helpers;
 use crate::json::{arr, b, n, obj, s, J};
-use crate::model::State;
+use crate::model::{Inbound, State};
 use crate::util;
 use std::fs;
 use std::path::PathBuf;
@@ -142,13 +142,48 @@ pub fn cloudflared_url_from_log() -> String {
     String::new()
 }
 
+/// Effective WS target: configured target_port, else first enabled WS
+/// inbound's port (0 = none).
+pub fn cloudflared_target_port(state: &State) -> i64 {
+    if state.cloudflared.target_port > 0 {
+        return state.cloudflared.target_port as i64;
+    }
+    state
+        .inbounds
+        .iter()
+        .find(|i| i.enabled && i.is_ws())
+        .map(|i| i.port as i64)
+        .unwrap_or(0)
+}
+
+fn clean_hostname(h: &str) -> String {
+    h.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 pub fn start_cloudflared(state: &State) -> Result<J, String> {
     let cf = &state.cloudflared;
     if !cf.enabled {
         return Err("cloudflared is disabled in state; enable it first".into());
     }
-    let bin = helpers::ensure_helper("cloudflared")?;
-    let target = cf.target_port as i64;
+    // Already running: report status; do NOT truncate the log (that would
+    // lose the quick-tunnel URL) or spawn a second tunnel.
+    if helpers::is_running("cloudflared") {
+        let mut st = cloudflared_status(state);
+        if let J::Obj(pairs) = &mut st {
+            pairs.push(("note".into(), s("already running")));
+        }
+        return Ok(st);
+    }
+    let bin = helpers::ensure_helper("cloudflared")
+        .map_err(|e| format!("cloudflared helper unavailable: {}", e))?;
+    let target = cloudflared_target_port(state);
     let (args, envs): (Vec<String>, Vec<(&str, &str)>) = match cf.mode.as_str() {
         "token" => {
             if cf.token.trim().is_empty() {
@@ -167,7 +202,9 @@ pub fn start_cloudflared(state: &State) -> Result<J, String> {
         _ => {
             // quick tunnel (default)
             if target <= 0 {
-                return Err("cloudflared quick mode needs target_port (local WS inbound port)".into());
+                return Err(
+                    "cloudflared quick mode needs target_port or an enabled WS inbound".into(),
+                );
             }
             (
                 vec![
@@ -202,7 +239,14 @@ pub fn start_cloudflared(state: &State) -> Result<J, String> {
         ("pid", n(pid)),
         ("running", b(helpers::pid_alive(pid))),
         ("url", s(&url)),
-        ("hostname", s(&cf.hostname)),
+        (
+            "hostname",
+            s(&if !cf.hostname.trim().is_empty() {
+                clean_hostname(&cf.hostname)
+            } else {
+                clean_hostname(&url)
+            }),
+        ),
         ("target_port", n(target)),
         (
             "note",
@@ -235,10 +279,10 @@ pub fn cloudflared_status(state: &State) -> J {
     };
     // Effective public hostname for CF sub variants: configured hostname in
     // token mode, the trycloudflare host in quick mode.
-    let hostname = if !cf.hostname.is_empty() {
-        cf.hostname.clone()
+    let hostname = if !cf.hostname.trim().is_empty() {
+        clean_hostname(&cf.hostname)
     } else {
-        url.trim_start_matches("https://").to_string()
+        clean_hostname(&url)
     };
     obj(vec![
         ("ok", b(true)),
@@ -249,7 +293,16 @@ pub fn cloudflared_status(state: &State) -> J {
         ("hostname", s(&hostname)),
         ("url", s(&url)),
         ("target_port", n(cf.target_port as i64)),
+        ("effective_target_port", n(cloudflared_target_port(state))),
         ("has_token", b(!cf.token.is_empty())),
+        (
+            "note",
+            s(if cf.mode == "token" && hostname.is_empty() {
+                "token mode without hostname: CF sub variants unavailable until hostname is set"
+            } else {
+                ""
+            }),
+        ),
         (
             "helper_present",
             b(helpers::find_helper("cloudflared").is_some()),
@@ -259,6 +312,10 @@ pub fn cloudflared_status(state: &State) -> J {
 
 /// Hostname to use for Cloudflare sub variants, if the tunnel is actually up.
 pub fn cloudflared_hostname(state: &State) -> Option<String> {
+    // Tunnel off/dead => no CF variant; direct links keep working.
+    if !state.cloudflared.enabled {
+        return None;
+    }
     let st = cloudflared_status(state);
     if st.get_bool("running") {
         let h = st.get_str("hostname").to_string();
@@ -286,7 +343,7 @@ pub fn set_cloudflared(
     if !token.is_empty() {
         state.cloudflared.token = token.to_string();
     }
-    state.cloudflared.hostname = hostname.to_string();
+    state.cloudflared.hostname = clean_hostname(hostname);
     if target_port > 0 {
         state.cloudflared.target_port = target_port as _;
     }
@@ -315,6 +372,140 @@ fn push_result(results: &mut Vec<J>, name: &str, r: Result<J, String>) {
     }
 }
 
+
+// --------------------------------------------------------------- mtproto
+//
+// MTProto inbounds run as mtg (9seconds/mtg) sidecars, one per inbound,
+// excluded from sing-box. Key `mtproto-<id>`: log logs/mtproto-<id>.log,
+// pid run/mtproto-<id>.pid, config etc/mtproto-<id>.toml (secret+bind-to).
+// Fail closed: a helper download failure is a named error and the inbound
+// simply does not run — there is no fallback path.
+
+pub fn mtproto_key(inbound: &Inbound) -> String {
+    format!("mtproto-{}", util::slug(&inbound.id))
+}
+
+fn mtproto_config_path(inbound: &Inbound) -> PathBuf {
+    util::home_dir()
+        .join("etc")
+        .join(format!("{}.toml", mtproto_key(inbound)))
+}
+
+fn mtproto_config_text(inbound: &Inbound) -> String {
+    format!(
+        "secret = \"{}\"\nbind-to = \"0.0.0.0:{}\"\nprefer-ip = \"prefer-ipv4\"\n",
+        inbound.mtproto_secret(),
+        inbound.port
+    )
+}
+
+pub fn mtproto_status(state: &State, inbound: &Inbound) -> J {
+    let key = mtproto_key(inbound);
+    let pid = read_pid(&key).unwrap_or(0);
+    let host = if !state.settings.host.is_empty() {
+        state.settings.host.clone()
+    } else if !state.public_host.is_empty() {
+        state.public_host.clone()
+    } else {
+        inbound.host.clone()
+    };
+    obj(vec![
+        ("name", s(&key)),
+        ("service", s(&key)),
+        ("inbound", s(&inbound.id)),
+        ("protocol", s("mtproto")),
+        ("enabled", b(inbound.enabled)),
+        ("running", b(helpers::pid_alive(pid))),
+        ("pid", n(pid)),
+        ("port", n(inbound.port as i64)),
+        ("sni", s(&inbound.sni)),
+        ("tg_link", s(&inbound.tg_link(&host))),
+        ("mtproto_secret", s(&inbound.mtproto_secret())),
+        ("helper_present", b(helpers::find_helper("mtg").is_some())),
+        ("log", s(&log_path(&key).display().to_string())),
+    ])
+}
+
+pub fn start_mtproto(state: &State, inbound: &Inbound) -> Result<J, String> {
+    let key = mtproto_key(inbound);
+    if inbound.mtproto_secret().is_empty() {
+        return Err(format!(
+            "mtproto inbound '{}' has no secret (sync generates one)",
+            inbound.name
+        ));
+    }
+    let cfg_text = mtproto_config_text(inbound);
+    let cfg_path = mtproto_config_path(inbound);
+    let running = helpers::is_running(&key);
+    let on_disk = fs::read_to_string(&cfg_path).unwrap_or_default();
+    if running && on_disk == cfg_text {
+        return Ok(mtproto_status(state, inbound));
+    }
+    let bin = helpers::ensure_helper("mtg").map_err(|e| {
+        format!(
+            "mtproto inbound '{}': mtg helper download failed: {}",
+            inbound.name, e
+        )
+    })?;
+    let _ = util::ensure_dirs();
+    if let Some(parent) = cfg_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&cfg_path, &cfg_text)
+        .map_err(|e| format!("write {}: {}", cfg_path.display(), e))?;
+    if running {
+        // Port/secret/domain changed under a live process: restart it.
+        let _ = helpers::stop_key(&key);
+    }
+    let pid = helpers::spawn_detached(
+        &key,
+        &bin,
+        &["run".into(), cfg_path.display().to_string()],
+        &[],
+    )
+    .map_err(|e| format!("mtproto inbound '{}': {}", inbound.name, e))?;
+    let mut st = mtproto_status(state, inbound);
+    if let J::Obj(pairs) = &mut st {
+        pairs.push(("started_pid".into(), n(pid)));
+    }
+    Ok(st)
+}
+
+pub fn stop_mtproto(inbound: &Inbound) -> Result<J, String> {
+    helpers::stop_key(&mtproto_key(inbound))
+}
+
+/// Reconcile all MTProto inbounds with state: enabled ones run (restarting
+/// on config change), disabled ones stop. Per-inbound results; one failure
+/// (e.g. mtg download) is reported by name and does not hide the rest.
+pub fn sync_mtproto(state: &State) -> J {
+    let mut results = Vec::new();
+    let mut ok = true;
+    for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
+        let r = if i.enabled {
+            start_mtproto(state, i)
+        } else {
+            stop_mtproto(i)
+        };
+        match r {
+            Ok(j) => results.push(j),
+            Err(e) => {
+                ok = false;
+                results.push(obj(vec![
+                    ("ok", b(false)),
+                    ("service", s(&mtproto_key(i))),
+                    ("inbound", s(&i.id)),
+                    ("error", s(&e)),
+                ]));
+            }
+        }
+    }
+    obj(vec![
+        ("ok", b(ok)),
+        ("mtproto", arr(results)),
+    ])
+}
+
 // --------------------------------------------------------- generic control
 
 fn service_status_entry(key: &str) -> J {
@@ -335,6 +526,9 @@ pub fn services_status(state: &State) -> J {
     for t in &state.dns_tunnels {
         list.push(service_status_entry(&dns::key(t)));
     }
+    for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
+        list.push(mtproto_status(state, i));
+    }
     for ob in &state.outbounds {
         if helpers::is_helper_kind(&ob.kind) {
             list.push(helpers::helper_instance_status(state, ob));
@@ -344,6 +538,15 @@ pub fn services_status(state: &State) -> J {
         ("ok", b(true)),
         ("services", arr(list)),
         ("cloudflared", cloudflared_status(state)),
+        (
+            "mtproto",
+            arr(state
+                .inbounds
+                .iter()
+                .filter(|i| i.is_mtproto())
+                .map(|i| mtproto_status(state, i))
+                .collect()),
+        ),
         ("dns", dns::status_all(state)),
         ("helpers", helpers::helper_status()),
     ])
@@ -359,8 +562,16 @@ pub fn start_service(state: &State, name: &str) -> Result<J, String> {
         "singbox" | "sing-box" => start_singbox(),
         "panel-api" | "api" | "panel" => start_panel_api(state),
         "cloudflared" => start_cloudflared(state),
+        "mtproto" => Ok(sync_mtproto(state)),
         _ => {
-            if let Some(id) = name.strip_prefix("dns:") {
+            if let Some(id) = name.strip_prefix("mtproto:") {
+                let i = state
+                    .inbounds
+                    .iter()
+                    .find(|i| i.is_mtproto() && (i.id == id || i.name == id))
+                    .ok_or_else(|| format!("no mtproto inbound: {}", id))?;
+                start_mtproto(state, i)
+            } else if let Some(id) = name.strip_prefix("dns:") {
                 let t = state
                     .dns_tunnels
                     .iter()
@@ -376,7 +587,7 @@ pub fn start_service(state: &State, name: &str) -> Result<J, String> {
                 helpers::start_helper_result(state, ob)
             } else {
                 Err(format!(
-                    "unknown service '{}' (singbox|panel-api|cloudflared|dns:<id>|helper:<outbound-id>)",
+                    "unknown service '{}' (singbox|panel-api|cloudflared|mtproto[:<id>]|dns:<id>|helper:<outbound-id>)",
                     name
                 ))
             }
@@ -389,8 +600,22 @@ pub fn stop_service(state: &State, name: &str) -> Result<J, String> {
         "singbox" | "sing-box" => stop_singbox(),
         "panel-api" | "api" | "panel" => stop_panel_api(),
         "cloudflared" => stop_cloudflared(),
+        "mtproto" => {
+            let mut results = Vec::new();
+            for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
+                push_result(&mut results, &mtproto_key(i), stop_mtproto(i));
+            }
+            Ok(obj(vec![("ok", b(true)), ("results", arr(results))]))
+        }
         _ => {
-            if let Some(id) = name.strip_prefix("dns:") {
+            if let Some(id) = name.strip_prefix("mtproto:") {
+                let i = state
+                    .inbounds
+                    .iter()
+                    .find(|i| i.is_mtproto() && (i.id == id || i.name == id))
+                    .ok_or_else(|| format!("no mtproto inbound: {}", id))?;
+                stop_mtproto(i)
+            } else if let Some(id) = name.strip_prefix("dns:") {
                 let t = state
                     .dns_tunnels
                     .iter()
@@ -431,6 +656,9 @@ pub fn restart(state: &State, name: &str) -> Result<J, String> {
 pub fn nuclear_stop(state: &State) -> J {
     let mut results = Vec::new();
     push_result(&mut results, "cloudflared", stop_cloudflared());
+    for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
+        push_result(&mut results, &mtproto_key(i), stop_mtproto(i));
+    }
     results.push(dns::stop_all(state));
     for ob in &state.outbounds {
         if helpers::is_helper_kind(&ob.kind) {
@@ -458,6 +686,7 @@ pub fn nuclear_start(state: &State) -> J {
         }
     }
     results.push(dns::start_all_enabled(state));
+    results.push(sync_mtproto(state));
     if state.cloudflared.enabled {
         push_result(&mut results, "cloudflared", start_cloudflared(state));
     }
@@ -478,6 +707,42 @@ fn update_env_path() -> PathBuf {
     util::home_dir().join("etc").join("update.env")
 }
 
+pub const DEFAULT_INSTALL_URL: &str =
+    "https://raw.githubusercontent.com/Void-II/acheron-/main/install.sh";
+pub const DEFAULT_RELEASE_URL: &str =
+    "https://github.com/Void-II/acheron-/releases/latest/download/acheron-linux-x86_64";
+
+fn env_or_default(key: &str, default: &str) -> String {
+    match std::env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => default.to_string(),
+    }
+}
+
+pub fn install_url() -> String {
+    env_or_default("ACH_INSTALL_URL", DEFAULT_INSTALL_URL)
+}
+pub fn release_url() -> String {
+    env_or_default("ACH_RELEASE_URL", DEFAULT_RELEASE_URL)
+}
+
+/// "0.2.0" -> (0,2,0); leading v and suffixes tolerated.
+pub fn version_tuple(v: &str) -> (i64, i64, i64) {
+    let v = v.trim().trim_start_matches('v');
+    let mut parts = v.split(|c: char| c == '.' || c == '-' || c == '+');
+    let mut next = || {
+        parts
+            .next()
+            .and_then(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    (next(), next(), next())
+}
+
+fn sh_quote(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
+}
+
 fn saved_env(state: Option<&State>) -> String {
     let home = util::home_dir().display().to_string();
     let port = state
@@ -494,34 +759,98 @@ fn saved_env(state: Option<&State>) -> String {
         }
     });
     format!(
-        "ACH_HOME={}\nACH_PORT={}\nACH_HOST={}\nACH_SANDBOX={}\n",
-        home, port, host, sandbox
+        "ACH_HOME={}\nACH_PORT={}\nACH_HOST={}\nACH_SANDBOX={}\nACH_INSTALL_URL={}\nACH_RELEASE_URL={}\n",
+        sh_quote(&home),
+        port,
+        sh_quote(&host),
+        sh_quote(&sandbox),
+        sh_quote(&install_url()),
+        sh_quote(&release_url())
     )
 }
 
-/// Check for an update. Honest: without ACH_VERSION_URL (a URL returning the
-/// latest version string) or ACH_LATEST_VERSION there is nothing to compare
-/// against, and we say so instead of claiming "up to date".
+/// Check for an update against the default GitHub release (env overrides:
+/// ACH_LATEST_VERSION, ACH_VERSION_URL). Honest error if unreachable.
 pub fn update_check() -> J {
     let current = env!("CARGO_PKG_VERSION");
     let latest = if let Ok(v) = std::env::var("ACH_LATEST_VERSION") {
-        v.trim().to_string()
+        if v.trim().is_empty() {
+            String::new()
+        } else {
+            v.trim().to_string()
+        }
+    } else {
+        String::new()
+    };
+    let latest = if !latest.is_empty() {
+        latest
     } else if let Ok(url) = std::env::var("ACH_VERSION_URL") {
+        if url.trim().is_empty() {
+            String::new()
+        } else {
+            match std::process::Command::new("curl")
+                .args(["-fsSL", "--max-time", "15", url.trim()])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                }
+                Ok(out) => {
+                    return obj(vec![
+                        ("ok", b(false)),
+                        ("current", s(current)),
+                        (
+                            "error",
+                            s(&format!(
+                                "version check fetch failed (curl exit {})",
+                                out.status.code().unwrap_or(-1)
+                            )),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    return obj(vec![
+                        ("ok", b(false)),
+                        ("current", s(current)),
+                        ("error", s(&format!("cannot run curl: {}", e))),
+                    ])
+                }
+            }
+        }
+    } else {
+        String::new()
+    };
+    let latest = if !latest.is_empty() {
+        latest
+    } else {
+        // Default source: follow releases/latest to its tag.
         match std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "15", &url])
+            .args([
+                "-fsSLI",
+                "--max-time",
+                "15",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}",
+                "https://github.com/Void-II/acheron-/releases/latest",
+            ])
             .output()
         {
             Ok(out) if out.status.success() => {
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
+                let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                url.rsplit("/tag/").next().unwrap_or("").trim().to_string()
             }
             Ok(out) => {
                 return obj(vec![
                     ("ok", b(false)),
                     ("current", s(current)),
+                    ("install_url", s(&install_url())),
+                    ("release_url", s(&release_url())),
                     (
                         "error",
                         s(&format!(
-                            "version check fetch failed (curl exit {})",
+                            "version check fetch failed (curl exit {}); no release published yet?",
                             out.status.code().unwrap_or(-1)
                         )),
                     ),
@@ -535,23 +864,18 @@ pub fn update_check() -> J {
                 ])
             }
         }
-    } else {
-        return obj(vec![
-            ("ok", b(false)),
-            ("current", s(current)),
-            ("update_available", b(false)),
-            (
-                "error",
-                s("no update source configured: set ACH_VERSION_URL or ACH_LATEST_VERSION"),
-            ),
-        ]);
     };
-    let latest_norm = latest.trim_start_matches('v');
+    let latest_norm = latest.trim().trim_start_matches('v').to_string();
     obj(vec![
         ("ok", b(true)),
         ("current", s(current)),
-        ("latest", s(latest_norm)),
-        ("update_available", b(latest_norm != current)),
+        ("latest", s(&latest_norm)),
+        (
+            "update_available",
+            b(version_tuple(&latest_norm) > version_tuple(current)),
+        ),
+        ("install_url", s(&install_url())),
+        ("release_url", s(&release_url())),
     ])
 }
 
@@ -559,78 +883,103 @@ pub fn check_update() -> J {
     update_check()
 }
 
-/// Detached self-update: re-run the installer (curl | sh) with the saved
-/// environment, logging to logs/update.log. State in $ACH_HOME is preserved
-/// by install.sh. Requires ACH_INSTALL_URL (installer script URL) or
-/// ACH_RELEASE_URL (release binary/tarball the installer will fetch).
+/// Detached self-update with zero setup: defaults to the public install.sh
+/// + latest release asset (ACH_INSTALL_URL / ACH_RELEASE_URL override).
+/// Refuses a second concurrent run (lockfile + live pid check). The
+/// installer verifies the asset version before swapping and the running
+/// version after, and reports honestly if the asset is not newer.
 pub fn self_update() -> J {
-    match self_update_with_state(None) {
+    match self_update_with_state(None, false) {
         Ok(j) => j,
         Err(e) => obj(vec![("ok", b(false)), ("error", s(&e))]),
     }
 }
 
 pub fn self_update_state(state: &State) -> J {
-    match self_update_with_state(Some(state)) {
+    self_update_state_force(state, false)
+}
+
+pub fn self_update_state_force(state: &State, force: bool) -> J {
+    match self_update_with_state(Some(state), force) {
         Ok(j) => j,
         Err(e) => obj(vec![("ok", b(false)), ("error", s(&e))]),
     }
 }
 
-fn self_update_with_state(state: Option<&State>) -> Result<J, String> {
-    let install_url = std::env::var("ACH_INSTALL_URL").unwrap_or_default();
-    let release_url = std::env::var("ACH_RELEASE_URL").unwrap_or_default();
-    if install_url.is_empty() && release_url.is_empty() {
-        return Err(
-            "self-update needs ACH_INSTALL_URL (install.sh URL) or ACH_RELEASE_URL \
-             (release asset URL); neither is set — refusing to guess a download source"
-                .into(),
-        );
-    }
+fn update_lock_path() -> PathBuf {
+    util::home_dir().join("run").join("update.lock")
+}
+
+fn self_update_with_state(state: Option<&State>, force: bool) -> Result<J, String> {
     let _ = util::ensure_dirs();
+    // Refuse concurrent updates.
+    if let Some(pid) = read_pid("update") {
+        if helpers::pid_alive(pid) {
+            return Err(format!(
+                "update already running (pid {}); watch logs/update.log",
+                pid
+            ));
+        }
+    }
+    let lock = update_lock_path();
+    if let Ok(text) = fs::read_to_string(&lock) {
+        if let Ok(pid) = text.trim().parse::<i64>() {
+            if helpers::pid_alive(pid) {
+                return Err(format!(
+                    "update already running (pid {}); watch logs/update.log",
+                    pid
+                ));
+            }
+        }
+        let _ = fs::remove_file(&lock); // stale lock
+    }
+    // Claim the lock; the detached script removes it on exit.
+    fs::write(&lock, format!("{}\n", std::process::id()))
+        .map_err(|e| format!("write {}: {}", lock.display(), e))?;
+
     let env_text = saved_env(state);
     let env_path = update_env_path();
     if let Some(parent) = env_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    fs::write(&env_path, &env_text).map_err(|e| format!("write {}: {}", env_path.display(), e))?;
+    if let Err(e) = fs::write(&env_path, &env_text) {
+        let _ = fs::remove_file(&lock);
+        return Err(format!("write {}: {}", env_path.display(), e));
+    }
 
-    // The installer replaces bin/acheron and restarts panel-api; run it
-    // detached so it survives killing our own process.
-    let script = if !install_url.is_empty() {
-        format!(
-            "set -a; . {}; set +a; export ACH_RELEASE_URL='{}'; curl -fsSL '{}' | sh",
-            env_path.display(),
-            release_url.replace('\'', ""),
-            install_url.replace('\'', "")
-        )
-    } else {
-        // Release-only: installer must already exist locally next to state.
-        let local = util::home_dir().join("install.sh");
-        if !local.is_file() {
-            return Err(format!(
-                "ACH_RELEASE_URL is set but no local installer at {} and no ACH_INSTALL_URL",
-                local.display()
-            ));
-        }
-        format!(
-            "set -a; . {}; set +a; export ACH_RELEASE_URL='{}'; sh {}",
-            env_path.display(),
-            release_url.replace('\'', ""),
-            local.display()
-        )
-    };
+    let script = format!(
+        "trap 'rm -f {}' EXIT; set -a; . {}; set +a; \
+         export ACH_INSTALL_URL={} ACH_RELEASE_URL={} ACH_FORCE_UPDATE={}; \
+         curl -fsSL {} | sh",
+        sh_quote(&lock.display().to_string()),
+        sh_quote(&env_path.display().to_string()),
+        sh_quote(&install_url()),
+        sh_quote(&release_url()),
+        if force { "1" } else { "0" },
+        sh_quote(&install_url())
+    );
     let sh = PathBuf::from("/bin/sh");
-    let pid = helpers::spawn_detached("update", &sh, &["-c".into(), script], &[])?;
+    let pid = match helpers::spawn_detached("update", &sh, &["-c".into(), script], &[]) {
+        Ok(pid) => pid,
+        Err(e) => {
+            let _ = fs::remove_file(&lock);
+            return Err(e);
+        }
+    };
+    let _ = fs::write(&lock, format!("{}\n", pid));
     Ok(obj(vec![
         ("ok", b(true)),
         ("action", s("self_update")),
         ("pid", n(pid)),
+        ("current", s(env!("CARGO_PKG_VERSION"))),
+        ("install_url", s(&install_url())),
+        ("release_url", s(&release_url())),
+        ("force", b(force)),
         ("log", s(&log_path("update").display().to_string())),
         ("env_file", s(&env_path.display().to_string())),
         (
             "note",
-            s("installer runs detached and restarts panel-api; state in ACH_HOME is preserved"),
+            s("installer runs detached, verifies asset+running version, restarts panel-api; state in ACH_HOME is preserved"),
         ),
     ]))
 }
@@ -657,7 +1006,7 @@ pub fn cloudflared_set(state: &mut State, payload: &J) -> Result<J, String> {
         }
     }
     if let Some(v) = payload.get("hostname") {
-        state.cloudflared.hostname = v.as_str().to_string();
+        state.cloudflared.hostname = clean_hostname(v.as_str());
     }
     if let Some(v) = payload.get("target_port") {
         let p = v.as_i64();
@@ -731,6 +1080,8 @@ pub fn action(state: &State, name: &str, act: &str) -> J {
             }
             obj(vec![("ok", b(true)), ("results", arr(results))])
         }
+        ("mtproto", "start") | ("mtproto", "restart") => sync_mtproto(state),
+        ("mtproto", "stop") => stop_service(state, "mtproto").unwrap_or_else(err_j),
         ("dns", "start") | ("dns", "restart") => dns::start_all_enabled(state),
         ("dns", "stop") => dns::stop_all(state),
         ("all", "start") => nuclear_start(state),

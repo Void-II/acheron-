@@ -29,7 +29,7 @@
 //!   127.0.0.1:9050, psiphon at 127.0.0.1:19081, matching helpers.
 
 use crate::json::{arr, b, n, obj, s, J};
-use crate::model::{Inbound, Outbound, State};
+use crate::model::{valid_front_domain, Inbound, Outbound, State, DEFAULT_FRONT_SNI};
 use crate::util;
 use std::path::PathBuf;
 use std::process::Command;
@@ -159,14 +159,27 @@ pub fn fingerprint_colon(hex: &str) -> String {
 }
 
 fn effective_sni(state: &State, inbound: &Inbound) -> String {
-    if !inbound.sni.is_empty() {
+    if inbound.protocol == "vless-reality" {
+        // Never hostname/127.0.0.1/empty in the generated config.
+        let banned = [
+            state.settings.host.as_str(),
+            state.public_host.as_str(),
+            inbound.host.as_str(),
+        ];
+        if valid_front_domain(&inbound.sni, &banned) {
+            return inbound.sni.clone();
+        }
+        return DEFAULT_FRONT_SNI.to_string();
+    }
+    let usable = |s: &str| !s.is_empty() && s != "127.0.0.1" && s != "localhost";
+    if usable(&inbound.sni) {
         inbound.sni.clone()
-    } else if !state.settings.sni.is_empty() {
+    } else if usable(&state.settings.sni) {
         state.settings.sni.clone()
-    } else if !inbound.host.is_empty() {
+    } else if usable(&inbound.host) {
         inbound.host.clone()
     } else {
-        "www.microsoft.com".to_string()
+        DEFAULT_FRONT_SNI.to_string()
     }
 }
 
@@ -176,6 +189,8 @@ fn effective_sni(state: &State, inbound: &Inbound) -> String {
 pub fn prepare(state: &mut State) -> Vec<String> {
     let mut errors = Vec::new();
     let _ = util::ensure_dirs();
+    // Reality SNI / MTProto secret self-heal on every sync.
+    state.heal_inbounds();
 
     for idx in 0..state.inbounds.len() {
         if !state.inbounds[idx].enabled {
@@ -853,10 +868,11 @@ fn route_tag(state: &State, user_group: &str, inbound: &Inbound) -> String {
 }
 
 pub fn generate(state: &State) -> J {
+    // MTProto runs as an mtg sidecar (services.rs), never in sing-box.
     let inbounds: Vec<J> = state
         .inbounds
         .iter()
-        .filter(|i| i.enabled)
+        .filter(|i| i.enabled && !i.is_mtproto())
         .map(|i| inbound_json(state, i))
         .collect();
 
@@ -876,7 +892,11 @@ pub fn generate(state: &State) -> J {
 
     // Route rules: per inbound, group active users by effective group.
     let mut rules: Vec<J> = vec![obj(vec![("action", s("sniff"))])];
-    for inbound in state.inbounds.iter().filter(|i| i.enabled) {
+    for inbound in state
+        .inbounds
+        .iter()
+        .filter(|i| i.enabled && !i.is_mtproto())
+    {
         let mut by_tag: Vec<(String, Vec<String>)> = Vec::new();
         for user in state.users.iter().filter(|u| u.active()) {
             let tag = route_tag(state, &user.outbound_group, inbound);
@@ -1127,6 +1147,34 @@ mod tests {
         // awg1 is outbounds[3] (direct, proton, psiphon, awg1): 19100+3.
         assert_eq!(helper_socks_port(&st, &awg), Some(19103));
         assert!(config_warnings(&st).iter().any(|w| w.contains("Empty")));
+    }
+
+    #[test]
+    fn reality_sni_heals_and_mtproto_excluded() {
+        let mut st = sample();
+        st.settings.host = "nl.example.com".to_string();
+        st.inbounds[0].sni = "127.0.0.1".to_string();
+        st.inbounds[0].host = "nl.example.com".to_string();
+        st.inbounds.push(Inbound {
+            id: "tg".to_string(),
+            name: "TG".to_string(),
+            protocol: "mtproto".to_string(),
+            port: 8445,
+            sni: "www.microsoft.com".to_string(),
+            ..Inbound::default()
+        });
+        let cfg = generate(&st);
+        let text = cfg.stringify();
+        assert!(text.contains("\"server_name\":\"www.microsoft.com\"") || text.contains("www.microsoft.com"), "{}", text);
+        assert!(!text.contains("127.0.0.1\",\"server_port\":443"), "{}", text);
+        assert!(!text.contains("in-tg"), "{}", text);
+        assert_eq!(cfg.get_arr("inbounds").len(), 1);
+        // prepare heals stored state too
+        let mut st2 = st.clone();
+        st2.inbounds[0].sni = String::new();
+        let _ = prepare(&mut st2);
+        assert_eq!(st2.inbounds[0].sni, "www.microsoft.com");
+        assert!(st2.inbounds[1].mtproto_secret().starts_with("ee"));
     }
 
     #[test]

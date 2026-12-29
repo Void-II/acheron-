@@ -20,6 +20,7 @@ pub fn load() -> State {
         Ok(j) => {
             let mut st = State::from_json(&j);
             heal_groups(&mut st);
+            st.heal_inbounds();
             st
         }
         Err(_) => State::default_state(),
@@ -101,8 +102,18 @@ pub fn user_public(u: &crate::model::User) -> J {
     ])
 }
 
-pub fn inbound_public(i: &crate::model::Inbound) -> J {
+/// Inbound view for list/get. MTProto carries `tg_link` + `mtproto_secret`
+/// (SSH-trusted contract: the panel reads these over SSH; the secret is the
+/// client credential, there are no per-user MTProto accounts).
+pub fn inbound_public(state: &State, i: &crate::model::Inbound) -> J {
     let reality_public = i.extra.get_str("reality_public");
+    let tg_host = if !state.settings.host.is_empty() {
+        state.settings.host.clone()
+    } else if !state.public_host.is_empty() {
+        state.public_host.clone()
+    } else {
+        i.host.clone()
+    };
     obj(vec![
         ("id", s(&i.id)),
         ("name", s(&i.name)),
@@ -120,6 +131,8 @@ pub fn inbound_public(i: &crate::model::Inbound) -> J {
         ("has_reality_keys", b(!i.extra.get_str("reality_private").is_empty())),
         ("reality_public_key", s(reality_public)),
         ("short_id", s(i.extra.get_str("short_id"))),
+        ("tg_link", s(&i.tg_link(&tg_host))),
+        ("mtproto_secret", s(&i.mtproto_secret())),
         ("extra", redact(&i.extra)),
     ])
 }
@@ -192,7 +205,7 @@ pub fn state_public(state: &State) -> J {
     obj(vec![
         ("version", n(state.version)),
         ("users", arr(state.users.iter().map(user_public).collect())),
-        ("inbounds", arr(state.inbounds.iter().map(inbound_public).collect())),
+        ("inbounds", arr(state.inbounds.iter().map(|i| inbound_public(state, i)).collect())),
         ("outbounds", arr(state.outbounds.iter().map(outbound_public).collect())),
         ("groups", arr(state.groups.iter().map(group_public).collect())),
         ("settings", settings_public(state)),
@@ -320,6 +333,7 @@ pub fn restore(j: &J) -> Result<State, String> {
     if state.groups.is_empty() {
         state.groups = State::default_state().groups;
     }
+    state.heal_inbounds();
     state.validate()?;
     Ok(state)
 }

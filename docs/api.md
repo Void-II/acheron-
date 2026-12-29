@@ -1,4 +1,4 @@
-# Acheron API reference (v0.1.0)
+# Acheron API reference (v0.2.0)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -89,10 +89,24 @@ Protocols: `vless-reality`, `vless-ws`, `vless-grpc`, `vmess-ws`,
 - TLS inbounds (ws/grpc/trojan/anytls/hy2/tuic/vmess-ws) use
   `cert_pem`/`cert_key_pem`; if absent a self-signed cert is generated via
   the `openssl` CLI (sync error naming it if openssl is missing).
-  `cert_fingerprint` is the SHA-256 of the DER cert; links carry
-  `pinSHA256` and no `allowInsecure` (AnyTLS/Hysteria2/TUIC links may still
-  need client-side insecure flags where no pin parameter exists — sing-box /
-  Clash subscription entries are pinned).
+  `cert_fingerprint` is the SHA-256 of the DER cert; share links carry
+  `pcs=<hex>` (order e.g. `type=ws&security=tls&host=..&path=%2Fws&sni=..&fp=chrome&pcs=..&encryption=none`),
+  never `pinSHA256`, never allowInsecure/insecure (omitted entirely when
+  no fingerprint yet). JSON formats keep format-specific pin fields
+  (vmess JSON `pinSHA256`, sing-box `certificate`, clash `fingerprint:`).
+  Reality SNI: default `www.microsoft.com`, self-heals on load/sync if
+  empty/IP/localhost/own hostname — never in config or links.
+- `mtproto` inbounds run as pinned mtg 2.3.0 sidecars (excluded from
+  sing-box; no users needed). `sni` = fake-TLS front domain (default
+  `www.microsoft.com`); secret `ee`+32hex+domain-hex is generated once,
+  stored in `extra.mtproto_secret`, stable across sync/restart;
+  `--regenerate-secret` rotates, explicit `mtproto_secret` sets it.
+  List/get include `tg_link` (`tg://proxy?server=<settings.host>&port=<port>&secret=<secret>`)
+  and `mtproto_secret`. Plain/base64 subs include the tg line;
+  singbox/clash omit it. Lifecycle: `services start|stop|restart
+  mtproto[:<id>]`, nuclear start/stop, autostart with `serve`, logs
+  `logs/mtproto-<id>.log`. Helper download failure = named error in the
+  mutation's `mtproto` report (fail closed, inbound does not run).
 
 ### Outbounds
 
@@ -239,14 +253,17 @@ binary, the expected path, and the env var — never a fake success.
 
 ### Update
 
-- `update --check`: compares `CARGO_PKG_VERSION` with `ACH_LATEST_VERSION`
-  or the body of `ACH_VERSION_URL`. Without either it returns `ok:false`
-  with the reason.
-- `update`: detached re-run of the installer with saved env
-  (`etc/update.env`: `ACH_HOME/ACH_PORT/ACH_HOST/ACH_SANDBOX`), logging to
-  `logs/update.log`. Needs `ACH_INSTALL_URL` (install.sh URL) or
-  `ACH_RELEASE_URL` (+ local `~/.acheron/install.sh`). State is preserved;
-  the panel API is restarted by the installer.
+- `update --check`: compares current version with `ACH_LATEST_VERSION`,
+  the body of `ACH_VERSION_URL`, or by default the latest GitHub release
+  tag of Void-II/acheron-. `update_available` only when strictly newer.
+- `update [--force]`: detached installer run, zero setup — defaults
+  `ACH_INSTALL_URL=https://raw.githubusercontent.com/Void-II/acheron-/main/install.sh`,
+  `ACH_RELEASE_URL=https://github.com/Void-II/acheron-/releases/latest/download/acheron-linux-x86_64`
+  (env overrides), saved env in `etc/update.env`, log `logs/update.log`.
+  Concurrent update refused (lockfile+pid). Installer verifies asset
+  version before swap + running version after; not-newer asset is
+  reported as not-updated unless `--force`. State preserved; panel API
+  restarted by the installer.
 
 ## HTTP examples (Vercel panel)
 

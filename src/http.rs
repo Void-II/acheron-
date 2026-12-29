@@ -41,6 +41,18 @@ pub fn serve(port: i64) -> Result<J, String> {
         state::save(&st)?;
     }
     let token = st.api_token.clone();
+    // Autostart sidecars with the panel: MTProto inbounds and an enabled
+    // cloudflared tunnel come back after install/update restarts.
+    // Best-effort in a thread; failures land in their service logs/status.
+    {
+        let st = st.clone();
+        std::thread::spawn(move || {
+            let _ = services::sync_mtproto(&st);
+            if st.cloudflared.enabled && !services::is_running("cloudflared") {
+                let _ = services::start_cloudflared(&st);
+            }
+        });
+    }
     let listener = TcpListener::bind(("0.0.0.0", port as u16))
         .map_err(|e| format!("bind 0.0.0.0:{}: {}", port, e))?;
     println!("acheron api listening on http://0.0.0.0:{}", port);

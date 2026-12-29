@@ -3,11 +3,13 @@
 //! - Remark template placeholders: {user} {outbound} {inbound}; empty
 //!   template (or empty result) falls back to the inbound name. Emoji in
 //!   remarks are kept verbatim and percent-encoded in link fragments.
-//! - TLS links carry `pinSHA256=<lowercase hex cert fingerprint>` and no
-//!   allowInsecure flag when a fingerprint is known. Only when no cert
-//!   fingerprint exists yet do links fall back to insecure flags
-//!   (allowInsecure=1 / insecure=1), because the self-signed cert cannot
-//!   be verified otherwise — run sync first to generate certs.
+//! - TLS share links carry `pcs=<lowercase hex cert fingerprint>` (never
+//!   `pinSHA256`, never allowInsecure/insecure — with no fingerprint known
+//!   both are simply omitted; run sync first to generate certs). JSON
+//!   formats keep their format-specific pin field (vmess JSON `pinSHA256`,
+//!   sing-box `certificate`, clash `fingerprint:`).
+//! - MTProto inbounds render as `tg://proxy?...` lines in plain/base64
+//!   subs and are omitted from singbox/clash (no broken entry).
 //! - Link host: settings.host, else state.public_host, else inbound.host,
 //!   else 127.0.0.1. Link port is always the inbound's own port.
 //! - `user_links` asks services::cloudflared_hostname(state) for the CF variant;
@@ -19,7 +21,7 @@
 //!   can export links for any user.
 
 use crate::json::{arr, b, n, obj, s, J};
-use crate::model::{Inbound, State, User};
+use crate::model::{valid_front_domain, Inbound, State, User, DEFAULT_FRONT_SNI};
 use crate::singbox::fingerprint_colon;
 use crate::util;
 
@@ -44,14 +46,24 @@ fn link_host(state: &State, inbound: &Inbound) -> String {
 }
 
 fn link_sni(state: &State, inbound: &Inbound, host: &str) -> String {
+    if inbound.protocol == "vless-reality" {
+        // Reality dest SNI must be a real site, never hostname/IP/empty.
+        let banned = [
+            host,
+            state.settings.host.as_str(),
+            state.public_host.as_str(),
+            inbound.host.as_str(),
+        ];
+        if valid_front_domain(&inbound.sni, &banned) {
+            return inbound.sni.clone();
+        }
+        return DEFAULT_FRONT_SNI.to_string();
+    }
     let usable = |s: &str| !s.is_empty() && s != "127.0.0.1" && s != "localhost";
     if usable(&inbound.sni) {
         inbound.sni.clone()
     } else if usable(&state.settings.sni) {
         state.settings.sni.clone()
-    } else if inbound.protocol.contains("reality") {
-        // Reality dest SNI must be a real site, never the link host/IP.
-        "www.microsoft.com".to_string()
     } else {
         host.to_string()
     }
@@ -183,9 +195,9 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
         }
         if !is_cf && !inbound.cert_pem.trim().is_empty() {
             pairs.push(("certificate", arr(vec![s(&inbound.cert_pem)])));
-        } else if !is_cf && pin.is_empty() && inbound.needs_tls() {
-            pairs.push(("insecure", b(true)));
         }
+        // No insecure fallback ever: without a cert the client verifies
+        // normally (sync generates the cert + pcs pin for share links).
         obj(pairs)
     };
     let ws_transport = || -> J {
@@ -195,14 +207,6 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
             ("headers", obj(vec![("Host", s(&ws_host))])),
         ])
     };
-    let insecure_pair = |key: &'static str| -> (&'static str, String) {
-        if pin.is_empty() && !is_cf {
-            (key, "1".to_string())
-        } else {
-            (key, String::new())
-        }
-    };
-
     let (url, singbox, clash) = match inbound.protocol.as_str() {
         "vless-reality" => {
             let flow = {
@@ -270,12 +274,10 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
         }
         "vless-ws" | "vless-grpc" => {
             let is_ws = inbound.protocol == "vless-ws";
+            // Order: type&security&host&path&sni&fp&pcs&encryption
             let mut pairs: Vec<(&str, String)> = vec![
-                ("encryption", "none".to_string()),
-                ("security", "tls".to_string()),
-                ("sni", sni.clone()),
-                ("fp", fingerprint.clone()),
                 ("type", if is_ws { "ws" } else { "grpc" }.to_string()),
+                ("security", "tls".to_string()),
             ];
             if is_ws {
                 pairs.push(("host", ws_host.clone()));
@@ -283,8 +285,10 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
             } else {
                 pairs.push(("serviceName", grpc_service.clone()));
             }
-            pairs.push(("pinSHA256", pin.clone()));
-            pairs.push(insecure_pair("allowInsecure"));
+            pairs.push(("sni", sni.clone()));
+            pairs.push(("fp", fingerprint.clone()));
+            pairs.push(("pcs", pin.clone()));
+            pairs.push(("encryption", "none".to_string()));
             let url = format!("vless://{}@{}:{}{}#{}", user.uuid, h, port, query(&pairs), frag);
             let transport = if is_ws {
                 ws_transport()
@@ -308,7 +312,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&user.uuid),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
-                if pin.is_empty() && !is_cf { "true" } else { "false" },
+                "false",
             );
             if !pin.is_empty() {
                 clash.push_str(&format!("  fingerprint: {}\n", yaml_str(&fingerprint_colon(&pin))));
@@ -369,7 +373,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 if is_ws { "true" } else { "false" },
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
-                if pin.is_empty() && is_ws && !is_cf { "true" } else { "false" },
+                "false",
             );
             if !pin.is_empty() {
                 clash.push_str(&format!("  fingerprint: {}\n", yaml_str(&fingerprint_colon(&pin))));
@@ -390,11 +394,11 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 h,
                 port,
                 query(&[
+                    ("type", "tcp".to_string()),
                     ("security", "tls".to_string()),
                     ("sni", sni.clone()),
-                    ("type", "tcp".to_string()),
-                    ("pinSHA256", pin.clone()),
-                    insecure_pair("allowInsecure"),
+                    ("fp", fingerprint.clone()),
+                    ("pcs", pin.clone()),
                 ]),
                 frag
             );
@@ -414,7 +418,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&user.uuid),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
-                if pin.is_empty() { "true" } else { "false" },
+                "false",
             );
             if !pin.is_empty() {
                 clash.push_str(&format!("  fingerprint: {}\n", yaml_str(&fingerprint_colon(&pin))));
@@ -454,8 +458,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 port,
                 query(&[
                     ("sni", sni.clone()),
-                    ("pinSHA256", pin.clone()),
-                    insecure_pair("insecure"),
+                    ("pcs", pin.clone()),
                 ]),
                 frag
             );
@@ -475,7 +478,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&user.uuid),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
-                if pin.is_empty() { "true" } else { "false" },
+                "false",
             );
             if !pin.is_empty() {
                 clash.push_str(&format!("  fingerprint: {}\n", yaml_str(&fingerprint_colon(&pin))));
@@ -491,8 +494,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 port,
                 query(&[
                     ("sni", sni.clone()),
-                    ("pinSHA256", pin.clone()),
-                    insecure_pair("insecure"),
+                    ("pcs", pin.clone()),
                     (
                         "obfs",
                         if obfs.is_empty() { String::new() } else { "salamander".to_string() },
@@ -522,7 +524,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 port,
                 yaml_str(&user.uuid),
                 yaml_str(&sni),
-                if pin.is_empty() { "true" } else { "false" },
+                "false",
             );
             if !pin.is_empty() {
                 clash.push_str(&format!("  fingerprint: {}\n", yaml_str(&fingerprint_colon(&pin))));
@@ -547,8 +549,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                     ("sni", sni.clone()),
                     ("congestion_control", cc.clone()),
                     ("alpn", "h3".to_string()),
-                    ("pinSHA256", pin.clone()),
-                    insecure_pair("allow_insecure"),
+                    ("pcs", pin.clone()),
                 ]),
                 frag
             );
@@ -571,12 +572,21 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&user.uuid),
                 yaml_str(&sni),
                 yaml_str(&cc),
-                if pin.is_empty() { "true" } else { "false" },
+                "false",
             );
             if !pin.is_empty() {
                 clash.push_str(&format!("  fingerprint: {}\n", yaml_str(&fingerprint_colon(&pin))));
             }
             (url, sb, clash)
+        }
+        "mtproto" => {
+            // tg link only: no sing-box/clash representation.
+            let server = if !state.settings.host.is_empty() {
+                state.settings.host.clone()
+            } else {
+                host.clone()
+            };
+            (inbound.tg_link(&server), J::Null, String::new())
         }
         _ => (String::new(), J::Null, String::new()),
     };
@@ -621,6 +631,10 @@ pub fn render_cf(state: &State, user: &User, format: &str, cf_hostname: Option<&
             .collect::<Vec<String>>()
             .join("\n"),
         "singbox" => {
+            let links: Vec<&Link> = links
+                .iter()
+                .filter(|l| !matches!(l.singbox, J::Null))
+                .collect();
             let tags: Vec<String> = links
                 .iter()
                 .map(|l| l.singbox.get_str("tag").to_string())
@@ -650,6 +664,8 @@ pub fn render_cf(state: &State, user: &User, format: &str, cf_hostname: Option<&
             .pretty()
         }
         "clash" => {
+            let links: Vec<&Link> =
+                links.iter().filter(|l| !l.clash.is_empty()).collect();
             let mut out = String::from("proxies:\n");
             for link in &links {
                 out.push_str(&link.clash);
@@ -779,8 +795,17 @@ mod tests {
         let ws = &links[0];
         assert_eq!(ws.remark, "🔥 Mahdi · WS 🚀 · Direct");
         assert!(ws.url.starts_with("vless://11111111-2222-4333-8444-555555555555@nl.example.com:8443?"));
-        assert!(ws.url.contains("pinSHA256=aabbcc"), "{}", ws.url);
+        // Exact param order: type&security&host&path&sni&fp&pcs&encryption
+        assert!(
+            ws.url.contains(
+                "?type=ws&security=tls&host=cdn.example.com&path=%2Fws&sni=cdn.example.com&fp=chrome&pcs=aabbcc&encryption=none#"
+            ),
+            "{}",
+            ws.url
+        );
+        assert!(!ws.url.contains("pinSHA256"), "{}", ws.url);
         assert!(!ws.url.contains("allowInsecure"), "{}", ws.url);
+        assert!(!ws.url.contains("insecure"), "{}", ws.url);
         // Emoji remark percent-encoded in fragment, verbatim in remark field.
         assert!(ws.url.contains("%F0%9F%94%A5"), "{}", ws.url);
         assert!(ws.clash.contains("fingerprint: \"AA:BB:CC\""), "{}", ws.clash);
@@ -812,6 +837,11 @@ mod tests {
         let cf = links.iter().find(|l| l.remark.ends_with("· CF")).unwrap();
         assert!(cf.url.contains("@abc.trycloudflare.com:443"), "{}", cf.url);
         assert!(!cf.url.contains("pinSHA256"), "{}", cf.url);
+        assert!(!cf.url.contains("pcs="), "{}", cf.url);
+        assert!(!cf.url.contains("insecure"), "{}", cf.url);
+        assert!(cf.url.contains("host=abc.trycloudflare.com"), "{}", cf.url);
+        assert!(cf.url.contains("sni=abc.trycloudflare.com"), "{}", cf.url);
+        assert!(cf.url.contains("path=%2Fws"), "{}", cf.url);
 
         let plain = render_cf(&st, &user, "plain", None);
         assert_eq!(plain.lines().count(), 2);
@@ -825,6 +855,106 @@ mod tests {
         let clash = render_cf(&st, &user, "clash", None);
         assert!(clash.contains("proxy-groups:"));
         assert!(clash.contains("🔥 Mahdi"));
+    }
+
+    #[test]
+    fn no_pin_no_pcs_no_insecure_any_protocol() {
+        let (mut st, user) = sample();
+        for proto in ["vless-ws", "vless-grpc", "trojan", "anytls", "hysteria2", "tuic"] {
+            st.inbounds.push(Inbound {
+                id: format!("x-{}", proto),
+                name: proto.to_string(),
+                protocol: proto.to_string(),
+                port: 9000,
+                sni: "cdn.example.com".to_string(),
+                path: "/ws".to_string(),
+                cert_fingerprint: String::new(),
+                ..Inbound::default()
+            });
+        }
+        for link in user_links_cf(&st, &user, None) {
+            if link.url.starts_with("vmess://") {
+                continue; // vmess JSON keeps format-specific pinSHA256 field
+            }
+            assert!(!link.url.contains("pinSHA256"), "{}", link.url);
+            assert!(!link.url.contains("allowInsecure"), "{}", link.url);
+            assert!(!link.url.contains("insecure"), "{}", link.url);
+        }
+        // The no-fingerprint ws inbound omits pcs entirely.
+        let links = user_links_cf(&st, &user, None);
+        let bare = links.iter().find(|l| l.remark.contains("vless-ws")).unwrap();
+        assert!(!bare.url.contains("pcs="), "{}", bare.url);
+        // With a fingerprint, every TLS protocol carries pcs=.
+        for i in &mut st.inbounds {
+            i.cert_fingerprint = "cafe01".to_string();
+        }
+        for link in user_links_cf(&st, &user, None) {
+            if link.url.starts_with("vmess://") {
+                continue;
+            }
+            assert!(link.url.contains("pcs=cafe01"), "{}", link.url);
+        }
+    }
+
+    #[test]
+    fn reality_sni_never_hostname_or_ip() {
+        let (mut st, user) = sample();
+        for bad in ["", "127.0.0.1", "localhost", "nl.example.com"] {
+            st.inbounds = vec![Inbound {
+                id: "r".to_string(),
+                name: "R".to_string(),
+                protocol: "vless-reality".to_string(),
+                port: 443,
+                sni: bad.to_string(),
+                host: "nl.example.com".to_string(),
+                ..Inbound::default()
+            }];
+            let links = user_links_cf(&st, &user, None);
+            assert!(
+                links[0].url.contains("sni=www.microsoft.com"),
+                "sni={:?} url={}",
+                bad,
+                links[0].url
+            );
+        }
+    }
+
+    #[test]
+    fn mtproto_tg_link_in_plain_not_json() {
+        let (mut st, user) = sample();
+        let mut ib = Inbound {
+            id: "tg".to_string(),
+            name: "TG".to_string(),
+            protocol: "mtproto".to_string(),
+            port: 8445,
+            sni: "www.microsoft.com".to_string(),
+            ..Inbound::default()
+        };
+        ib.extra.set(
+            "mtproto_secret",
+            s("ee0123456789abcdef0123456789abcdef7777772e6d6963726f736f66742e636f6d"),
+        );
+        st.inbounds.push(ib);
+        let plain = render_cf(&st, &user, "plain", None);
+        assert!(
+            plain.contains(
+                "tg://proxy?server=nl.example.com&port=8445&secret=ee0123456789abcdef0123456789abcdef7777772e6d6963726f736f66742e636f6d"
+            ),
+            "{}",
+            plain
+        );
+        let b64 = render_cf(&st, &user, "base64", None);
+        assert!(String::from_utf8(util::b64_decode(&b64).unwrap())
+            .unwrap()
+            .contains("tg://proxy?"));
+        let singbox = render_cf(&st, &user, "singbox", None);
+        assert!(!singbox.contains("tg://"), "{}", singbox);
+        assert!(!singbox.contains("mtproto"), "{}", singbox);
+        let clash = render_cf(&st, &user, "clash", None);
+        assert!(!clash.contains("tg://"), "{}", clash);
+        // No CF variant for mtproto.
+        let links = user_links_cf(&st, &user, Some("abc.trycloudflare.com"));
+        assert_eq!(links.iter().filter(|l| l.url.starts_with("tg://")).count(), 1);
     }
 
     #[test]

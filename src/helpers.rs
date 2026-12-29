@@ -61,6 +61,19 @@ pub const HELPERS: &[HelperDef] = &[
         source: "https://github.com/cloudflare/cloudflared",
     },
     HelperDef {
+        // MTProto fake-TLS sidecar. Asset mtg-<ver>-linux-<arch>.tar.gz
+        // (amd64/arm64); binary `mtg` inside (tree search fallback).
+        // Upstream publishes no checksum file we can pin, so downloads
+        // warn by name unless ACH_SHA256_MTG / helper-checksums.conf set.
+        name: "mtg",
+        version: "2.3.0",
+        bin: "mtg",
+        url: "https://github.com/9seconds/mtg/releases/download/v{version}/mtg-{version}-linux-{arch}.tar.gz",
+        archive: "tar.gz",
+        inner: "mtg-{version}-linux-{arch}/mtg",
+        source: "https://github.com/9seconds/mtg",
+    },
+    HelperDef {
         // wireproxy (pufferffish/wireproxy) with AmneziaWG support is the
         // "wireproxy-awg" build. Upstream wireproxy releases do not publish a
         // stable asset name we can pin confidently, so a URL must be supplied
@@ -262,6 +275,14 @@ pub fn ensure_helper(name: &str) -> Result<PathBuf, String> {
             env_key(def.name),
             def.name
         ));
+    }
+    if want_sha.is_none() {
+        eprintln!(
+            "acheron: warning: no published/configured sha256 for helper {} {};              download is NOT checksum-verified (set ACH_SHA256_{} to pin one)",
+            def.name,
+            def.version,
+            env_key(def.name)
+        );
     }
     let _ = util::ensure_dirs();
     let dir = bin_dir();

@@ -1,4 +1,4 @@
-# Acheron v0.1.0
+# Acheron v0.2.0
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -11,8 +11,11 @@ hosts where you have SSH + a few ports and nothing else. A separate panel
 - **Users** with UUID, enable/disable, expiry, traffic limit, per-user sub
   token, per-user outbound group.
 - **Inbounds**: VLESS Reality / WS / gRPC, VMess WS / TCP, Trojan,
-  Shadowsocks, AnyTLS, Hysteria2, TUIC. TLS inbounds get a self-signed cert
-  (via `openssl` CLI) with `pinSHA256` in client links — no `allowInsecure`.
+  Shadowsocks, AnyTLS, Hysteria2, TUIC, MTProto (fake-TLS via pinned
+  `mtg` sidecar, `tg://proxy` link in plain/base64 subs). TLS inbounds get
+  a self-signed cert (via `openssl` CLI) with `pcs=<hex>` in share links —
+  never `pinSHA256`, never allowInsecure/insecure. Reality SNI defaults to
+  `www.microsoft.com` and self-heals if empty/IP/own hostname.
 - **Outbounds**: direct, SOCKS, HTTP, WireGuard (multi-profile, urltest),
   AmneziaWG (wireproxy-awg), OpenVPN, Xray, Tor, Psiphon, WARP.
   **Groups**: urltest / selector / fallback over outbound ids, per-inbound
@@ -33,11 +36,11 @@ hosts where you have SSH + a few ports and nothing else. A separate panel
 ## Install
 
 ```sh
-# from a source checkout (needs cargo):
-ACH_PORT=12080 ACH_SANDBOX=1 sh install.sh
+# zero setup (bare sandbox, no git/cargo): downloads the latest release
+curl -fsSL https://raw.githubusercontent.com/Void-II/acheron-/main/install.sh | ACH_PORT=2053 ACH_SANDBOX=1 sh
 
-# or pipe it, with a release asset:
-curl -fsSL <install.sh URL> | ACH_RELEASE_URL=<asset URL> sh
+# from a source checkout (needs cargo):
+ACH_FROM_SOURCE=1 ACH_PORT=12080 ACH_SANDBOX=1 sh install.sh
 ```
 
 Environment: `ACH_HOME` (state dir, default `~/.acheron`, preserved across
@@ -45,11 +48,16 @@ updates), `ACH_PORT` (default `12080`), `ACH_HOST` (default `127.0.0.1`),
 `ACH_SANDBOX=1`, `ACH_SRC`, `ACH_RELEASE_URL`, `ACH_RELEASE_SHA256`
 (verified when set), `ACH_NO_START=1`.
 
-The installer builds from source when cargo + source are present, else
-downloads `ACH_RELEASE_URL` (raw binary / `.tar.gz` / `.zip`), else fails
-with instructions. It never overwrites `state.json`, stops the old panel API
-by pidfile, swaps the binary, restarts, and health-checks
-`http://127.0.0.1:$ACH_PORT/health`.
+The installer downloads the release asset by default (`ACH_RELEASE_URL`
+overrides; raw binary / `.tar.gz` / `.zip` / local file), builds from
+source only with `ACH_SRC`/`ACH_FROM_SOURCE=1` (or as fallback if the
+download fails and cargo+source exist). It verifies the asset `--version`
+before swapping and the running version after, reports honestly when the
+asset is not newer (nothing swapped; `ACH_FORCE_UPDATE=1` reinstalls),
+refuses concurrent runs, never overwrites `state.json`, stops the old
+panel API by pidfile, swaps, restarts, and health-checks
+`http://127.0.0.1:$ACH_PORT/health`. Saved `etc/install.env` supplies
+port/host/sandbox defaults on update.
 
 ## Layout (`$ACH_HOME`, default `~/.acheron`)
 
@@ -104,7 +112,7 @@ not — sync never claims verified when it is not.
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.1.0)
+## Honest stubs / limitations (v0.2.0)
 
 - Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
   and cloudflared (2025.5.0). SHA-256 is verified **when configured**
@@ -128,9 +136,16 @@ not — sync never claims verified when it is not.
   (`outbounds wake`), not traffic-triggered.
 - WireGuard outbound test uses sing-box clash_api delay (per-profile when
   profile tags exist); it reports delay, not an exit IP.
-- Self-update needs `ACH_INSTALL_URL` or `ACH_RELEASE_URL`; update check
-  needs `ACH_VERSION_URL` or `ACH_LATEST_VERSION`. Without them both say so
-  instead of guessing.
+- Self-update and update check are zero-setup (default install.sh +
+  latest release asset; `ACH_INSTALL_URL`/`ACH_RELEASE_URL`/
+  `ACH_VERSION_URL`/`ACH_LATEST_VERSION` override). Concurrent updates
+  are refused. The release workflow (`.github/workflows/release.yml`)
+  publishes `acheron-linux-x86_64` to `v<Cargo.toml version>` on push to
+  main / `v*` tags.
+- MTProto: one shared fake-TLS secret per inbound (no per-user accounts);
+  `tg_link`/`mtproto_secret` are in inbound list/get (SSH-trusted).
+  Upstream mtg publishes no checksum file, so its download warns by name
+  unless `ACH_SHA256_MTG` is pinned.
 - DNS tunnel key generation is implemented for dnstt (`-gen-key`);
   slipstream/vaydns use their server defaults (check their logs/docs for
   client parameters).

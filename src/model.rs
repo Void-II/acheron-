@@ -22,7 +22,46 @@ pub const PROTOCOLS: &[&str] = &[
     "anytls",
     "hysteria2",
     "tuic",
+    "mtproto",
 ];
+
+/// Default Reality dest / MTProto fake-TLS front domain. Reality SNI must
+/// be a real site, never our own hostname/IP/empty.
+pub const DEFAULT_FRONT_SNI: &str = "www.microsoft.com";
+
+fn is_ip_like(s: &str) -> bool {
+    s.contains(':') || (!s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// A usable front domain (Reality dest / fake-TLS domain): a real hostname,
+/// not an IP, not localhost, and not one of `banned` (our own hostnames).
+pub fn valid_front_domain(s: &str, banned: &[&str]) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && !is_ip_like(s)
+        && !s.eq_ignore_ascii_case("localhost")
+        && util::valid_host(s)
+        && !banned.iter().any(|b| !b.is_empty() && s.eq_ignore_ascii_case(b.trim()))
+}
+
+/// Fake-TLS MTProto secret: `ee` + 32 hex (16 random bytes) + hex(domain).
+pub fn mtproto_secret_for(domain: &str, rand32hex: &str) -> String {
+    let domain_hex: String = domain.bytes().map(|b| format!("{:02x}", b)).collect();
+    format!("ee{}{}", rand32hex, domain_hex)
+}
+
+/// The 32-hex random part of a well-formed fake-TLS secret, if any.
+pub fn mtproto_secret_rand(secret: &str) -> Option<&str> {
+    let s = secret.trim();
+    if s.len() > 34
+        && s.starts_with("ee")
+        && s.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        Some(&s[2..34])
+    } else {
+        None
+    }
+}
 
 pub const OUTBOUND_KINDS: &[&str] = &[
     "direct", "socks", "http", "wireguard", "awg", "openvpn", "xray", "tor", "psiphon", "warp",
@@ -158,6 +197,24 @@ impl Inbound {
         matches!(
             self.protocol.as_str(),
             "vless-ws" | "vless-grpc" | "vmess-ws" | "trojan" | "anytls" | "hysteria2" | "tuic"
+        )
+    }
+    pub fn is_mtproto(&self) -> bool {
+        self.protocol == "mtproto"
+    }
+    pub fn mtproto_secret(&self) -> String {
+        self.extra.get_str("mtproto_secret").to_string()
+    }
+    /// tg:// link; `host` is the public server host (settings.host).
+    pub fn tg_link(&self, host: &str) -> String {
+        if !self.is_mtproto() {
+            return String::new();
+        }
+        format!(
+            "tg://proxy?server={}&port={}&secret={}",
+            host,
+            self.port,
+            self.mtproto_secret()
         )
     }
     pub fn is_ws(&self) -> bool {
@@ -724,6 +781,45 @@ impl State {
     /// The default routing group: id/name "default", else the first group.
     pub fn default_group(&self) -> Option<&Group> {
         self.find_group("default").or_else(|| self.groups.first())
+    }
+
+    /// Self-heal Reality SNI and MTProto domain/secret in place.
+    /// Reality: empty/IP/localhost/own-hostname SNI becomes
+    /// DEFAULT_FRONT_SNI. MTProto: empty/IP/localhost domain becomes the
+    /// default; the fake-TLS secret is generated once and kept stable —
+    /// only its domain suffix is rewritten if the domain changed, keeping
+    /// the random part (explicit regenerate clears it first, see api.rs).
+    pub fn heal_inbounds(&mut self) {
+        let banned = [self.settings.host.clone(), self.public_host.clone()];
+        for i in &mut self.inbounds {
+            match i.protocol.as_str() {
+                "vless-reality" => {
+                    let mut b: Vec<&str> = banned.iter().map(|s| s.as_str()).collect();
+                    b.push(&i.host);
+                    if !valid_front_domain(&i.sni, &b) {
+                        i.sni = DEFAULT_FRONT_SNI.to_string();
+                    }
+                }
+                "mtproto" => {
+                    if !valid_front_domain(&i.sni, &[]) {
+                        i.sni = DEFAULT_FRONT_SNI.to_string();
+                    }
+                    let secret = i.mtproto_secret();
+                    let want = mtproto_secret_for(
+                        &i.sni,
+                        mtproto_secret_rand(&secret).unwrap_or(""),
+                    );
+                    if secret != want {
+                        let rand = mtproto_secret_rand(&secret)
+                            .map(|r| r.to_string())
+                            .unwrap_or_else(|| util::rand_hex(16));
+                        let fixed = mtproto_secret_for(&i.sni, &rand);
+                        i.extra.set("mtproto_secret", s(&fixed));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {

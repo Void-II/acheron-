@@ -30,7 +30,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const INBOUND_PROTOCOLS: &[&str] = &[
     "vless-reality", "vless-ws", "vless-grpc", "vmess-ws", "vmess-tcp",
-    "trojan", "shadowsocks", "anytls", "hysteria2", "tuic",
+    "trojan", "shadowsocks", "anytls", "hysteria2", "tuic", "mtproto",
 ];
 const OUTBOUND_KINDS: &[&str] = &[
     "direct", "socks", "http", "wireguard", "awg", "openvpn", "xray",
@@ -194,6 +194,10 @@ fn finish(st: &State, mut result: J) -> R {
     state::save(st)?;
     let report = singbox::sync(st);
     set(&mut result, "sync", report);
+    // MTProto sidecars reconcile on every mutation (start/stop/restart);
+    // failures (e.g. mtg download) are named in `mtproto`, not hidden.
+    let healed = state::load();
+    set(&mut result, "mtproto", services::sync_mtproto(&healed));
     Ok(result)
 }
 fn save_only(st: &State) -> Result<(), ApiErr> {
@@ -214,7 +218,14 @@ fn user_full(u: &User) -> J {
         ("created", n(u.created)),
     ])
 }
-fn inbound_full(i: &Inbound) -> J {
+fn inbound_full(st: &State, i: &Inbound) -> J {
+    let tg_host = if !st.settings.host.is_empty() {
+        st.settings.host.clone()
+    } else if !st.public_host.is_empty() {
+        st.public_host.clone()
+    } else {
+        i.host.clone()
+    };
     obj(vec![
         ("id", s(&i.id)), ("name", s(&i.name)), ("protocol", s(&i.protocol)),
         ("port", n(i.port as i64)), ("enabled", b(i.enabled)),
@@ -223,8 +234,13 @@ fn inbound_full(i: &Inbound) -> J {
         ("outbound_group", s(&i.outbound_group)),
         ("cert_fingerprint", s(&i.cert_fingerprint)),
         ("cert_pem", s(&i.cert_pem)), ("cert_key_pem", s(&i.cert_key_pem)),
+        ("tg_link", s(&i.tg_link(&tg_host))),
+        ("mtproto_secret", s(&i.mtproto_secret())),
         ("extra", i.extra.clone()),
     ])
+}
+fn inbound_view(st: &State, i: &Inbound, secrets: bool) -> J {
+    if secrets { inbound_full(st, i) } else { state::inbound_public(st, i) }
 }
 fn outbound_full(o: &Outbound) -> J {
     obj(vec![
@@ -301,7 +317,7 @@ fn apply_inbound(groups: &[Group], i: &mut Inbound, p: &J) {
     if let Some(v) = pi64_any(p, &["port"]) { i.port = v as _; }
     if let Some(v) = pbool_any(p, &["enabled", "enable"]) { i.enabled = v; }
     if pbool_any(p, &["disable"]) == Some(true) { i.enabled = false; }
-    if let Some(v) = pstr_any(p, &["sni"]) { i.sni = v; }
+    if let Some(v) = pstr_any(p, &["sni", "domain"]) { i.sni = v; }
     if let Some(v) = pstr_any(p, &["path"]) { i.path = v; }
     if let Some(v) = pstr_any(p, &["service_name"]) { i.service_name = v; }
     if let Some(v) = pstr_any(p, &["host"]) { i.host = v; }
@@ -312,6 +328,14 @@ fn apply_inbound(groups: &[Group], i: &mut Inbound, p: &J) {
     if let Some(v) = pstr_any(p, &["cert_key_pem"]) { i.cert_key_pem = v; }
     if let Some(v) = pstr_any(p, &["cert_fingerprint"]) { i.cert_fingerprint = v; }
     if let Some(v) = p.get("extra") { i.extra = merge(i.extra.clone(), v.clone()); }
+    // MTProto: explicit secret set / regenerate (heal_inbounds fills a
+    // fresh secret and fixes the domain suffix afterwards).
+    if let Some(v) = pstr_any(p, &["mtproto_secret"]).filter(|v| !v.is_empty()) {
+        i.extra.set("mtproto_secret", s(&v));
+    }
+    if pbool_any(p, &["regenerate_secret", "rotate_secret"]) == Some(true) {
+        i.extra.set("mtproto_secret", s(""));
+    }
 }
 fn apply_outbound(o: &mut Outbound, p: &J) {
     if let Some(v) = pstr_any(p, &["name"]) { o.name = v; }
@@ -393,7 +417,10 @@ pub fn dispatch(words: &[String], p: &J) -> R {
         ["status"] => cmd_status(),
         ["sync"] => {
             let st = state::load();
-            let mut r = ok(vec![("sync", singbox::sync(&st))]);
+            let mut r = ok(vec![
+                ("sync", singbox::sync(&st)),
+                ("mtproto", services::sync_mtproto(&state::load())),
+            ]);
             if p.get_bool("show_config") || p.get_bool("show-config") {
                 set(&mut r, "config", singbox::generate(&st));
             }
@@ -417,7 +444,8 @@ pub fn dispatch(words: &[String], p: &J) -> R {
         ["logs"] | ["logs", _] => {
             let svc = pstr_any(p, &["service"]).or_else(|| pos(p, 0))
                 .or_else(|| cmd.get(1).map(|v| v.to_string()))
-                .unwrap_or_else(|| "singbox".to_string());
+                .unwrap_or_else(|| "singbox".to_string())
+                .replace(':', "-");
             let lines = pi64_any(p, &["lines", "n"]).unwrap_or(100).max(1) as usize;
             Ok(wrap("logs", services::logs_tail(&svc, lines)))
         }
@@ -427,7 +455,11 @@ pub fn dispatch(words: &[String], p: &J) -> R {
             if p.get_bool("check") {
                 Ok(wrap("update", services::update_check()))
             } else {
-                Ok(wrap("update", services::self_update()))
+                let st = state::load();
+                Ok(wrap(
+                    "update",
+                    services::self_update_state_force(&st, p.get_bool("force")),
+                ))
             }
         }
         ["backup"] => {
@@ -471,6 +503,8 @@ fn cmd_status() -> R {
         ("services", services::status(&st)),
         ("helpers", helpers::helper_status()),
         ("cloudflared", services::cloudflared_status(&st)),
+        ("mtproto", arr(st.inbounds.iter().filter(|i| i.is_mtproto())
+            .map(|i| services::mtproto_status(&st, i)).collect())),
         ("dns", arr(dns_status)),
     ]))
 }
@@ -525,13 +559,12 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
 
 fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
     let mut st = state::load();
-    let view = |i: &Inbound| if secrets { inbound_full(i) } else { state::inbound_public(i) };
     match sub {
         "list" => Ok(ok(vec![("inbounds",
-            arr(st.inbounds.iter().map(view).collect()))])),
+            arr(st.inbounds.iter().map(|i| inbound_view(&st, i, secrets)).collect()))])),
         "get" => {
             let i = inbound_idx(&st, &req_key(p, "inbound")?)?;
-            Ok(ok(vec![("inbound", view(&st.inbounds[i]))]))
+            Ok(ok(vec![("inbound", inbound_view(&st, &st.inbounds[i].clone(), secrets))]))
         }
         "create" | "add" => {
             let src = unwrap_payload(p, "inbound");
@@ -546,8 +579,15 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
             let ids: Vec<String> = st.inbounds.iter().map(|i| i.id.clone()).collect();
             let mut ib = Inbound {
                 id: unique_id(&ids, &pstr(src, "id"), &name),
-                name, protocol, port: port as _, enabled: true,
-                sni: st.settings.sni.clone(), path: String::new(),
+                name, protocol: protocol.clone(), port: port as _, enabled: true,
+                // Reality/MTProto default to www.microsoft.com via heal,
+                // never inherit settings.sni (often the own hostname).
+                sni: if matches!(protocol.as_str(), "vless-reality" | "mtproto") {
+                    String::new()
+                } else {
+                    st.settings.sni.clone()
+                },
+                path: String::new(),
                 service_name: String::new(), host: st.settings.host.clone(),
                 outbound_group: String::new(), cert_fingerprint: String::new(),
                 cert_pem: String::new(), cert_key_pem: String::new(),
@@ -555,9 +595,18 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
             };
             apply_inbound(&st.groups, &mut ib, src);
             check_in(&ib.protocol, INBOUND_PROTOCOLS, "protocol")?;
-            let out = view(&ib);
             st.inbounds.push(ib);
-            finish(&st, ok(vec![("inbound", out)]))
+            // Reality SNI default/heal + MTProto domain/secret generation.
+            st.heal_inbounds();
+            let id = st.inbounds.last().unwrap().id.clone();
+            let out = inbound_view(&st, &st.inbounds.last().unwrap().clone(), secrets);
+            let mut r = finish(&st, ok(vec![("inbound", out)]))?;
+            // Refresh view post-sync (cert fingerprint / keys generated).
+            let healed = state::load();
+            if let Some(i) = healed.find_inbound(&id) {
+                set(&mut r, "inbound", inbound_view(&healed, &i.clone(), secrets));
+            }
+            Ok(r)
         }
         "edit" | "enable" | "disable" => {
             let i = inbound_idx(&st, &req_key(p, "inbound")?)?;
@@ -566,11 +615,21 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
             if sub == "enable" { st.inbounds[i].enabled = true; }
             if sub == "disable" { st.inbounds[i].enabled = false; }
             check_in(&st.inbounds[i].protocol, INBOUND_PROTOCOLS, "protocol")?;
-            let out = view(&st.inbounds[i]);
-            finish(&st, ok(vec![("inbound", out)]))
+            st.heal_inbounds();
+            let id = st.inbounds[i].id.clone();
+            let out = inbound_view(&st, &st.inbounds[i].clone(), secrets);
+            let mut r = finish(&st, ok(vec![("inbound", out)]))?;
+            let healed = state::load();
+            if let Some(i) = healed.find_inbound(&id) {
+                set(&mut r, "inbound", inbound_view(&healed, &i.clone(), secrets));
+            }
+            Ok(r)
         }
         "remove" | "delete" => {
             let i = inbound_idx(&st, &req_key(p, "inbound")?)?;
+            if st.inbounds[i].is_mtproto() {
+                let _ = services::stop_mtproto(&st.inbounds[i].clone());
+            }
             let removed = st.inbounds.remove(i);
             finish(&st, ok(vec![("removed", s(&removed.id))]))
         }
@@ -813,6 +872,7 @@ fn cmd_sub_settings(sub: &str, p: &J) -> R {
             if let Some(v) = pi64_any(src, &["engine_port"]) {
                 st.engine_port = v as _;
             }
+            st.heal_inbounds();
             let out = settings_json(&st);
             finish(&st, ok(vec![("settings", out)]))
         }
@@ -955,7 +1015,8 @@ fn unknown_sub(cmd: &str, sub: &str) -> ApiErr {
 
 const BOOL_FLAGS: &[&str] = &[
     "secrets", "stdin", "check", "help", "show_config", "show-config",
-    "rotate_token", "rotate_uuid", "append_profiles",
+    "rotate_token", "rotate_uuid", "append_profiles", "force",
+    "regenerate_secret", "rotate_secret",
 ];
 const STRING_FLAGS: &[&str] = &[
     "name", "id", "uuid", "sub_token", "token", "host", "sni", "path",
@@ -965,6 +1026,7 @@ const STRING_FLAGS: &[&str] = &[
     "domain", "format", "remark_template", "public_host", "group",
     "outbound_group", "selected", "strategy", "service", "user", "key",
     "mode", "hostname", "cert_pem", "cert_key_pem", "cert_fingerprint",
+    "mtproto_secret", "domain",
     "file", "json",
 ];
 
@@ -1066,6 +1128,10 @@ fn parse_cli(args: &[String]) -> Result<(Vec<String>, J), ApiErr> {
 fn is_command_word(_idx: usize, _w: &str) -> bool { true }
 
 pub fn run(args: Vec<String>) -> i32 {
+    if matches!(args.first().map(|a| a.as_str()), Some("--version") | Some("-V")) {
+        println!("acheron {}", VERSION);
+        return 0;
+    }
     let (api_mode, rest): (bool, Vec<String>) = match args.first() {
         Some(a) if a == "api" => (true, args[1..].to_vec()),
         _ => (args.iter().any(|a| a == "--api"),
@@ -1129,7 +1195,7 @@ fn print_human(argv: &[String], j: &J) {
         println!("{}", HELP);
         return;
     }
-    if cmd == "version" {
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
         println!("acheron {}", VERSION);
         return;
     }
@@ -1183,7 +1249,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.1.1 — CLI/API-only server panel (sing-box core)
+acheron 0.2.0 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output
@@ -1199,7 +1265,10 @@ Commands:
         [--name N] [--protocol P] [--port N] [--sni S] [--path /ws]
         [--service-name S] [--host H] [--outbound-group G]
         protocols: vless-reality vless-ws vless-grpc vmess-ws vmess-tcp
-                   trojan shadowsocks anytls hysteria2 tuic
+                   trojan shadowsocks anytls hysteria2 tuic mtproto
+        mtproto: fake-TLS via mtg sidecar; sni=front domain (default
+                   www.microsoft.com), secret auto-generated, tg_link in
+                   list/get; [--regenerate-secret] rotates it
   outbounds list|get|create|edit|remove|test|activate|sleep|wake|export|import [id]
         [--name N] [--kind K] [--host H] [--port N] [--username U]
         [--password P] [--uuid U] [--sni S] [--region R] ...
@@ -1222,7 +1291,7 @@ Commands:
   logs [service] [--lines N]
   services [status] | services start|stop|restart <service>
         | services nuclear-stop | services nuclear-start
-  update [--check]
+  update [--check] [--force]   (zero-setup defaults; --force reinstalls same/older)
   backup [--secrets]        restore --stdin | --json '{...}' | --file path
 
 Payloads: --json '<obj>' / --stdin / --file path give partial objects for
