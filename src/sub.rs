@@ -16,25 +16,19 @@
 //!   `render(..., cf)` uses the passed hostname, and `None` also falls
 //!   back to services::cloudflared_hostname(state). Use `user_links_cf` with an
 //!   explicit Option when "no CF variant" must be forced via render_cf.
-//! - One config per attached outbound: for each enabled inbound, one
-//!   variant per enabled member of the user's effective outbound group
-//!   (user group, else inbound group, else default), named
-//!   "inbound · outbound" (a remark template with {outbound} renders
-//!   that member; a template without it gets " · outbound" appended
-//!   when there are several members). Each variant carries a distinct
-//!   derived credential (model::variant_credential) that sing-box
-//!   routes by auth_user to exactly that outbound — fail-closed, never
-//!   the group selector. CF variants are generated per member too.
-//!   MTProto has no per-user accounts/outbound routing, so it stays a
-//!   single tg:// link. A group with no enabled members yields no
-//!   variant for that inbound (fail-closed).
+//! - One config per enabled inbound, always carrying the user's own
+//!   UUID (never a derived/per-outbound credential). Attached
+//!   outbounds form the user's group; sing-box routes the user to
+//!   that group (selector `selected`, or urltest/fallback across
+//!   members). CF twin for WS inbounds. A group with no enabled
+//!   members yields no config for that inbound (fail-closed).
 //! - Gating (enabled / sub_enabled / expiry / traffic) is the caller's
 //!   job via `check()`; link building itself is unconditional so the panel
 //!   can export links for any user.
 
 use crate::json::{arr, b, n, obj, s, J};
 use crate::model::{
-    valid_front_domain, variant_credential, Inbound, Outbound, State, User,
+    valid_front_domain, Inbound, Outbound, State, User,
     DEFAULT_FRONT_SNI,
 };
 use crate::singbox::fingerprint_colon;
@@ -84,10 +78,8 @@ fn link_sni(state: &State, inbound: &Inbound, host: &str) -> String {
     }
 }
 
-/// Remark for one variant. Empty template: "inbound · outbound".
-/// Template with {outbound}: rendered with this member's name.
-/// Template without {outbound}: rendered, plus " · outbound" appended
-/// when several members would otherwise share one remark.
+/// Remark. Empty template: inbound name. {outbound} renders the
+/// group's selected/first member name.
 fn remark_for(
     state: &State,
     user: &User,
@@ -98,10 +90,7 @@ fn remark_for(
     let outbound_name = outbound.map(|o| o.name.as_str()).unwrap_or("Direct");
     let template = state.settings.remark_template.trim();
     if template.is_empty() {
-        return match outbound {
-            Some(_) => format!("{} · {}", inbound.name, outbound_name),
-            None => inbound.name.clone(),
-        };
+        return inbound.name.clone();
     }
     let remark = template
         .replace("{user}", &user.name)
@@ -112,11 +101,8 @@ fn remark_for(
     } else {
         remark
     };
-    if outbound.is_some() && variant_count > 1 && !template.contains("{outbound}") {
-        format!("{} · {}", remark, outbound_name)
-    } else {
-        remark
-    }
+    let _ = variant_count;
+    remark
 }
 
 fn query(pairs: &[(&str, String)]) -> String {
@@ -144,7 +130,7 @@ fn yaml_str(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// One link for one inbound + one attached outbound variant.
+/// One link for one inbound.
 /// `cf_host` set => Cloudflare variant (ws inbounds only, host:443,
 /// valid CF cert, no pcs/pin and no allowInsecure anywhere).
 fn build_link(
@@ -155,12 +141,8 @@ fn build_link(
     outbound: Option<&Outbound>,
     variant_count: usize,
 ) -> Link {
-    // Distinct derived credential per outbound (see model); the raw
-    // user uuid is only used when there is no group at all (legacy).
-    let cred = match outbound {
-        Some(o) => variant_credential(user, o),
-        None => user.uuid.clone(),
-    };
+    // Always the user's own UUID, identical on every config.
+    let cred = user.uuid.clone();
     let is_cf = cf_host.is_some();
     let host = cf_host
         .map(|h| h.to_string())
@@ -177,11 +159,11 @@ fn build_link(
     } else {
         base_remark
     };
-    let tag = match (outbound, is_cf) {
-        (Some(o), true) => format!("in-{}-{}-cf", inbound.id, o.id),
-        (Some(o), false) => format!("in-{}-{}", inbound.id, o.id),
-        (None, true) => format!("in-{}-cf", inbound.id),
-        (None, false) => format!("in-{}", inbound.id),
+    let _ = outbound;
+    let tag = if is_cf {
+        format!("in-{}-cf", inbound.id)
+    } else {
+        format!("in-{}", inbound.id)
     };
     let fingerprint = if state.settings.fingerprint.is_empty() {
         "chrome".to_string()
@@ -623,41 +605,45 @@ fn build_link(
 }
 
 /// Links with an explicit CF hostname (None = no CF variants).
-/// One variant per enabled member of the user's effective group for
-/// each enabled inbound, plus a CF variant per member for WS inbounds.
+/// One config per enabled inbound (+ CF twin for WS), same user UUID.
 pub fn user_links_cf(state: &State, user: &User, cf_hostname: Option<&str>) -> Vec<Link> {
     let cf = cf_hostname.filter(|h| !h.trim().is_empty());
     let mut links = Vec::new();
     for inbound in state.inbounds.iter().filter(|i| i.enabled) {
         if inbound.is_mtproto() {
-            // No per-user MTProto accounts, no outbound routing: one link.
             let link = build_link(state, user, inbound, None, None, 1);
             if !link.url.is_empty() {
                 links.push(link);
             }
             continue;
         }
-        let members: Vec<Option<&Outbound>> = match state.effective_group(user, inbound) {
-            Some(group) => state
-                .group_members(group)
-                .into_iter()
-                .map(Some)
-                .collect(),
-            // No group exists at all: legacy single direct variant.
-            None => vec![None],
-        };
-        // Group with no enabled members => no variants (fail-closed).
-        let count = members.len();
-        for outbound in members {
-            let link = build_link(state, user, inbound, None, outbound, count);
-            if !link.url.is_empty() {
-                links.push(link);
-            }
-            if let (Some(host), true) = (cf, inbound.is_ws()) {
-                let cf_link = build_link(state, user, inbound, Some(host), outbound, count);
-                if !cf_link.url.is_empty() {
-                    links.push(cf_link);
+        // Selected enabled member names {outbound}; empty group = fail-closed.
+        let outbound: Option<Option<&Outbound>> = match state.effective_group(user, inbound) {
+            Some(group) => {
+                let members = state.group_members(group);
+                if members.is_empty() {
+                    None
+                } else {
+                    Some(Some(
+                        members
+                            .iter()
+                            .find(|o| o.id == group.selected)
+                            .copied()
+                            .unwrap_or(members[0]),
+                    ))
                 }
+            }
+            None => Some(None),
+        };
+        let Some(outbound) = outbound else { continue };
+        let link = build_link(state, user, inbound, None, outbound, 1);
+        if !link.url.is_empty() {
+            links.push(link);
+        }
+        if let (Some(host), true) = (cf, inbound.is_ws()) {
+            let cf_link = build_link(state, user, inbound, Some(host), outbound, 1);
+            if !cf_link.url.is_empty() {
+                links.push(cf_link);
             }
         }
     }
@@ -843,11 +829,7 @@ mod tests {
         assert_eq!(links.len(), 2);
         let ws = &links[0];
         assert_eq!(ws.remark, "🔥 Mahdi · WS 🚀 · Direct");
-        // Variant credential: derived from user uuid + outbound id,
-        // never the raw user uuid.
-        let direct = st.find_outbound("direct").unwrap();
-        let cred = variant_credential(&user, direct);
-        assert_ne!(cred, user.uuid);
+        let cred = user.uuid.clone();
         assert!(ws.url.starts_with(&format!("vless://{}@nl.example.com:8443?", cred)), "{}", ws.url);
         assert_eq!(ws.singbox.get_str("uuid"), cred);
         assert!(ws.clash.contains(&cred), "{}", ws.clash);
@@ -877,10 +859,7 @@ mod tests {
         let j = J::parse(std::str::from_utf8(&decoded).unwrap()).unwrap();
         assert_eq!(j.get_str("add"), "nl.example.com");
         assert_eq!(j.get_str("port"), "8444");
-        assert_eq!(
-            j.get_str("id"),
-            variant_credential(&user, st.find_outbound("direct").unwrap())
-        );
+        assert_eq!(j.get_str("id"), user.uuid);
         assert_eq!(j.get_str("net"), "ws");
         assert_eq!(j.get_str("tls"), "tls");
         assert_eq!(j.get_str("pinSHA256"), "ddeeff");
@@ -1028,89 +1007,44 @@ mod tests {
     }
 
     #[test]
-    fn one_variant_per_attached_outbound_all_formats() {
+    fn one_config_per_inbound_same_uuid_all_formats() {
         use crate::model::{Group, Outbound};
         let (mut st, mut user) = sample();
-        st.settings.remark_template = String::new(); // default naming
+        st.settings.remark_template = String::new();
         st.inbounds.retain(|i| i.id == "ws");
         st.outbounds.push(Outbound {
-            id: "socks1".to_string(),
-            name: "Socks NL".to_string(),
-            kind: "socks".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 1080,
-            ..Outbound::default()
+            id: "socks1".into(), name: "Socks NL".into(), kind: "socks".into(),
+            host: "127.0.0.1".into(), port: 1080, ..Outbound::default()
         });
         st.outbounds.push(Outbound {
-            id: "off".to_string(),
-            name: "Disabled".to_string(),
-            kind: "socks".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 1081,
-            enabled: false,
-            ..Outbound::default()
+            id: "off".into(), name: "Disabled".into(), kind: "socks".into(),
+            host: "127.0.0.1".into(), port: 1081, enabled: false, ..Outbound::default()
         });
         st.groups.push(Group {
-            id: "user-u1".to_string(),
-            name: "user-u1".to_string(),
-            strategy: "selector".to_string(),
+            id: "user-u1".into(), name: "user-u1".into(), strategy: "selector".into(),
             members: vec!["direct".into(), "socks1".into(), "off".into()],
-            selected: "direct".into(),
+            selected: "socks1".into(),
         });
-        user.outbound_group = "user-u1".to_string();
-        st.users[0].outbound_group = "user-u1".to_string();
-
-        // 2 enabled members x (direct + CF) = 4; disabled member absent.
+        user.outbound_group = "user-u1".into();
+        st.users[0].outbound_group = "user-u1".into();
+        // One config + CF twin, both with the user's own UUID.
         let links = user_links_cf(&st, &user, Some("edge.example.com"));
-        assert_eq!(links.len(), 4, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
-        let remarks: Vec<&str> = links.iter().map(|l| l.remark.as_str()).collect();
-        assert_eq!(
-            remarks,
-            vec![
-                "WS 🚀 · Direct",
-                "WS 🚀 · Direct · CF",
-                "WS 🚀 · Socks NL",
-                "WS 🚀 · Socks NL · CF"
-            ]
-        );
-        // Distinct credentials per outbound; CF twin shares its member's.
-        let cred_of = |l: &Link| {
-            l.url
-                .trim_start_matches("vless://")
-                .split('@')
-                .next()
-                .unwrap()
-                .to_string()
-        };
-        assert_ne!(cred_of(&links[0]), cred_of(&links[2]));
-        assert_eq!(cred_of(&links[0]), cred_of(&links[1]));
-        assert_eq!(cred_of(&links[2]), cred_of(&links[3]));
-        assert_ne!(cred_of(&links[0]), user.uuid);
-        // CF variants: no pcs, no allowInsecure, in any format.
-        for l in links.iter().filter(|l| l.remark.ends_with("· CF")) {
-            assert!(!l.url.contains("pcs="), "{}", l.url);
-            assert!(!l.url.contains("allowInsecure"), "{}", l.url);
-            assert!(!l.clash.contains("\n  fingerprint:"), "{}", l.clash);
-            assert!(!l.singbox.stringify().contains("certificate"));
+        assert_eq!(links.len(), 2, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
+        assert_eq!(links[0].remark, "WS 🚀");
+        assert_eq!(links[1].remark, "WS 🚀 · CF");
+        for l in &links {
+            assert!(l.url.starts_with(&format!("vless://{}@", user.uuid)), "{}", l.url);
+            assert_eq!(l.singbox.get_str("uuid"), user.uuid);
+            assert!(l.clash.contains(&user.uuid));
         }
-        // All render formats carry both variants.
-        let plain = render_cf(&st, &user, "plain", Some("edge.example.com"));
-        assert_eq!(plain.lines().count(), 4);
-        let b64 = render_cf(&st, &user, "base64", Some("edge.example.com"));
-        assert_eq!(String::from_utf8(util::b64_decode(&b64).unwrap()).unwrap(), plain);
+        assert!(!links[1].url.contains("pcs="));
+        assert!(!links[1].url.contains("allowInsecure"));
+        assert_eq!(render_cf(&st, &user, "plain", Some("edge.example.com")).lines().count(), 2);
         let sb = J::parse(&render_cf(&st, &user, "singbox", Some("edge.example.com"))).unwrap();
-        let tags: Vec<String> = sb
-            .get_arr("outbounds")
-            .iter()
-            .map(|o| o.get_str("tag").to_string())
-            .collect();
-        assert!(tags.contains(&"in-ws-direct".to_string()), "{:?}", tags);
-        assert!(tags.contains(&"in-ws-socks1-cf".to_string()), "{:?}", tags);
-        let clash = render_cf(&st, &user, "clash", Some("edge.example.com"));
-        assert!(clash.contains("WS 🚀 · Socks NL"), "{}", clash);
-        assert!(clash.contains("WS 🚀 · Direct · CF"), "{}", clash);
-
-        // Group with no enabled members: no variants (fail-closed).
+        let tags: Vec<String> = sb.get_arr("outbounds").iter().map(|o| o.get_str("tag").to_string()).collect();
+        assert!(tags.contains(&"in-ws".to_string()), "{:?}", tags);
+        assert!(tags.contains(&"in-ws-cf".to_string()), "{:?}", tags);
+        // Group with no enabled members: no config (fail-closed).
         st.groups.last_mut().unwrap().members = vec!["off".into()];
         assert!(user_links_cf(&st, &user, None).is_empty());
     }

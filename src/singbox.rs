@@ -18,13 +18,9 @@
 //! - sing-box has no "fallback" outbound: strategy `fallback` is emitted
 //!   as urltest with 10s interval and tolerance 0 (fast failover to the
 //!   currently fastest member), interrupt_exist_connections=false.
-//! - Per-outbound variants: each active user appears in an inbound once
-//!   per enabled member of their effective group, as auth user
-//!   "<user-id>#<outbound-id>" with the derived variant credential
-//!   (model::variant_credential, same as sub links). Route rules send
-//!   each auth_user to exactly that outbound's tag — never the group
-//!   selector/urltest — and route.final is `block`, so anything that
-//!   does not match a variant rule is dropped, not leaked direct.
+//! - Each active user appears once per inbound with their own UUID.
+//!   Route rules send auth_user (user name) to their effective group
+//!   (selector selected / urltest / fallback); route.final is `block`.
 //! - Fail-closed: a group with no enabled members, and any outbound whose
 //!   config is missing/invalid, is emitted as a `block` outbound under its
 //!   normal tag so route rules still resolve and traffic is dropped
@@ -36,10 +32,7 @@
 //!   127.0.0.1:9050, psiphon at 127.0.0.1:19081, matching helpers.
 
 use crate::json::{arr, b, n, obj, s, J};
-use crate::model::{
-    valid_front_domain, variant_auth_name, variant_credential, Inbound, Outbound, State,
-    DEFAULT_FRONT_SNI,
-};
+use crate::model::{valid_front_domain, Inbound, Outbound, State, DEFAULT_FRONT_SNI};
 use crate::util;
 use std::path::PathBuf;
 use std::process::Command;
@@ -408,59 +401,38 @@ pub fn config_warnings(state: &State) -> Vec<String> {
 
 // ---- config generation ----
 
-/// Inbound user entries: one per (active user, enabled group member)
-/// variant, with the derived credential the sub link carries. A user
-/// whose group has no enabled members gets no entry (fail-closed);
-/// with no group at all, the legacy single entry is kept.
+/// Inbound user entries: one per active user, own UUID. Group with
+/// no enabled members => no entry (fail-closed).
 fn users_json(state: &State, inbound: &Inbound) -> Vec<J> {
     let mut out = Vec::new();
     for u in state.users.iter().filter(|u| u.active()) {
-        let variants: Vec<(String, String)> = match state.effective_group(u, inbound) {
-            Some(group) => state
-                .group_members(group)
-                .iter()
-                .map(|o| (variant_auth_name(u, o), variant_credential(u, o)))
-                .collect(),
-            None => vec![(u.name.clone(), u.uuid.clone())],
-        };
-        for (name, cred) in variants {
-            out.push(match inbound.protocol.as_str() {
-                "vless-reality" => {
-                    let flow = {
-                        let f = inbound.extra.get_str("flow");
-                        if !f.is_empty() {
-                            f.to_string()
-                        } else {
-                            state.settings.flow.clone()
-                        }
-                    };
-                    if flow.is_empty() {
-                        obj(vec![("name", s(&name)), ("uuid", s(&cred))])
-                    } else {
-                        obj(vec![
-                            ("name", s(&name)),
-                            ("uuid", s(&cred)),
-                            ("flow", s(&flow)),
-                        ])
-                    }
-                }
-                "vless-ws" | "vless-grpc" => {
-                    obj(vec![("name", s(&name)), ("uuid", s(&cred))])
-                }
-                "vmess-ws" | "vmess-tcp" => obj(vec![
-                    ("name", s(&name)),
-                    ("uuid", s(&cred)),
-                    ("alterId", n(0)),
-                ]),
-                "tuic" => obj(vec![
-                    ("name", s(&name)),
-                    ("uuid", s(&cred)),
-                    ("password", s(&cred)),
-                ]),
-                // trojan / shadowsocks / anytls / hysteria2: password.
-                _ => obj(vec![("name", s(&name)), ("password", s(&cred))]),
-            });
+        if let Some(group) = state.effective_group(u, inbound) {
+            if state.group_members(group).is_empty() {
+                continue;
+            }
         }
+        let (name, cred) = (u.name.clone(), u.uuid.clone());
+        out.push(match inbound.protocol.as_str() {
+            "vless-reality" => {
+                let flow = {
+                    let f = inbound.extra.get_str("flow");
+                    if !f.is_empty() { f.to_string() } else { state.settings.flow.clone() }
+                };
+                if flow.is_empty() {
+                    obj(vec![("name", s(&name)), ("uuid", s(&cred))])
+                } else {
+                    obj(vec![("name", s(&name)), ("uuid", s(&cred)), ("flow", s(&flow))])
+                }
+            }
+            "vless-ws" | "vless-grpc" => obj(vec![("name", s(&name)), ("uuid", s(&cred))]),
+            "vmess-ws" | "vmess-tcp" => obj(vec![
+                ("name", s(&name)), ("uuid", s(&cred)), ("alterId", n(0)),
+            ]),
+            "tuic" => obj(vec![
+                ("name", s(&name)), ("uuid", s(&cred)), ("password", s(&cred)),
+            ]),
+            _ => obj(vec![("name", s(&name)), ("password", s(&cred))]),
+        });
     }
     out
 }
@@ -901,41 +873,23 @@ pub fn generate(state: &State) -> J {
         outbounds.push(obj(vec![("type", s("direct")), ("tag", s("direct"))]));
     }
 
-    // Route rules: per inbound, each variant auth_user goes to exactly
-    // its attached outbound's tag. Legacy no-group users keep the old
-    // behaviour (default group / direct). Disabled members have no
-    // auth entry and no rule, so their variant cannot connect at all.
+    // Route rules: auth_user -> effective group (or default/direct).
     let mut rules: Vec<J> = vec![obj(vec![("action", s("sniff"))])];
-    for inbound in state
-        .inbounds
-        .iter()
-        .filter(|i| i.enabled && !i.is_mtproto())
-    {
+    for inbound in state.inbounds.iter().filter(|i| i.enabled && !i.is_mtproto()) {
         let mut by_tag: Vec<(String, Vec<String>)> = Vec::new();
         for user in state.users.iter().filter(|u| u.active()) {
-            match state.effective_group(user, inbound) {
+            let tag = match state.effective_group(user, inbound) {
                 Some(group) => {
-                    for member in state.group_members(group) {
-                        let tag = outbound_tag(&member.id);
-                        let name = variant_auth_name(user, member);
-                        if let Some(entry) = by_tag.iter_mut().find(|(t, _)| *t == tag) {
-                            entry.1.push(name);
-                        } else {
-                            by_tag.push((tag, vec![name]));
-                        }
-                    }
+                    if state.group_members(group).is_empty() { continue; }
+                    group_tag(&group.id)
                 }
-                None => {
-                    let tag = state
-                        .default_group()
-                        .map(|g| group_tag(&g.id))
-                        .unwrap_or_else(|| "direct".to_string());
-                    if let Some(entry) = by_tag.iter_mut().find(|(t, _)| *t == tag) {
-                        entry.1.push(user.name.clone());
-                    } else {
-                        by_tag.push((tag, vec![user.name.clone()]));
-                    }
-                }
+                None => state.default_group().map(|g| group_tag(&g.id))
+                    .unwrap_or_else(|| "direct".to_string()),
+            };
+            if let Some(e) = by_tag.iter_mut().find(|(t, _)| *t == tag) {
+                e.1.push(user.name.clone());
+            } else {
+                by_tag.push((tag, vec![user.name.clone()]));
             }
         }
         for (tag, names) in by_tag {
@@ -946,8 +900,7 @@ pub fn generate(state: &State) -> J {
             ]));
         }
     }
-    // Fail-closed: unmatched traffic is blocked, never sent direct or
-    // through a group selector the client did not pick.
+    // Fail-closed: unmatched traffic is blocked.
     outbounds.push(block_outbound("block"));
     let final_tag = "block".to_string();
 
@@ -1152,8 +1105,7 @@ mod tests {
             .expect("psiphon socks");
         assert_eq!(psiphon.get_i64("server_port"), 19081);
 
-        // Reality inbound carries variant users + keys; route rules send
-        // each auth_user to its attached outbound, final is block.
+        // Reality inbound carries users + keys; final is block.
         assert!(text.contains("\"private_key\":\"priv\""));
         assert!(text.contains("\"auth_user\""));
         assert!(text.contains("\"final\":\"block\""));
@@ -1161,48 +1113,23 @@ mod tests {
     }
 
     #[test]
-    fn variant_users_route_to_exact_outbound() {
+    fn user_own_uuid_routes_to_group() {
         let st = sample(); // default group members: direct + proton
         let cfg = generate(&st);
-        let inbound = &cfg.get_arr("inbounds")[0];
-        let users = inbound.get_arr("users");
-        let names: Vec<String> = users.iter().map(|u| u.get_str("name").to_string()).collect();
-        assert_eq!(names, vec!["u1#direct".to_string(), "u1#proton".to_string()]);
-        let creds: Vec<String> = users.iter().map(|u| u.get_str("uuid").to_string()).collect();
-        assert_ne!(creds[0], creds[1]);
-        assert_ne!(creds[0], st.users[0].uuid);
-        // Credentials agree with the sub-link derivation.
-        assert_eq!(
-            creds[1],
-            crate::model::variant_credential(&st.users[0], st.find_outbound("proton").unwrap())
-        );
+        let users = cfg.get_arr("inbounds")[0].get_arr("users");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].get_str("uuid"), st.users[0].uuid);
+        let name = users[0].get_str("name").to_string();
+        assert!(!name.contains('#'));
         let rules = cfg.get("route").unwrap().get_arr("rules");
-        let rule_for = |auth: &str| {
-            rules
-                .iter()
-                .find(|r| {
-                    r.get_arr("auth_user")
-                        .iter()
-                        .any(|a| a.as_str() == auth)
-                })
-                .map(|r| r.get_str("outbound").to_string())
-        };
-        assert_eq!(rule_for("u1#direct").as_deref(), Some("out-direct"));
-        assert_eq!(rule_for("u1#proton").as_deref(), Some("out-proton"));
+        let rule = rules.iter().find(|r| r.get_arr("auth_user").iter().any(|a| a.as_str() == name)).unwrap();
+        assert!(rule.get_str("outbound").starts_with("grp-"), "{}", rule.stringify());
         assert_eq!(cfg.get("route").unwrap().get_str("final"), "block");
-
-        // Disabled member: no auth entry, no rule (fail-closed).
+        // Empty group: no auth entry (fail-closed).
         let mut st2 = sample();
-        st2.outbounds
-            .iter_mut()
-            .find(|o| o.id == "proton")
-            .unwrap()
-            .enabled = false;
+        for o in st2.outbounds.iter_mut() { o.enabled = false; }
         let cfg2 = generate(&st2);
-        let users2 = cfg2.get_arr("inbounds")[0].get_arr("users");
-        assert_eq!(users2.len(), 1);
-        assert_eq!(users2[0].get_str("name"), "u1#direct");
-        assert!(!cfg2.stringify().contains("u1#proton"));
+        assert!(cfg2.get_arr("inbounds")[0].get_arr("users").is_empty());
     }
 
     #[test]

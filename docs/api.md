@@ -1,4 +1,4 @@
-# Acheron API reference (v0.2.1)
+# Acheron API reference (v0.2.2)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -157,11 +157,11 @@ Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
 Fields: `name`, `strategy` (`urltest|selector|fallback`), `members`
 (outbound ids), `selected` (selector choice).
 Routing: user group → inbound group → default group/direct. The sub
-contains one config per enabled member of the effective group, named
-`inbound · outbound`, each with a distinct derived credential;
-sing-box routes each variant's `auth_user` (`<user-id>#<outbound-id>`)
-to exactly that outbound, `route.final` is `block`, and a group with
-no enabled members yields no variant (fail-closed). Attaching
+contains one config per enabled inbound, always with the user's own
+UUID; sing-box routes `auth_user` to the effective group (selector
+`selected`, or urltest/fallback across members), `route.final` is
+`block`, and a group with no enabled members yields no config
+(fail-closed). Attaching
 outbounds directly on a user payload (`outbounds: [ids]`) persists
 them as a dedicated `user-<id>` group; group edit also accepts
 `add_members` / `remove_members` deltas. Inbound/DNS ports must not
@@ -181,7 +181,7 @@ short interval (documented behaviour, not silent).
 | `sub-settings get\|set` | `host`, `port`, `sni`, `fingerprint`, `flow`, `remark_template`, `format` |
 
 Remark template placeholders: `{user}`, `{outbound}`, `{inbound}`; empty
-template names each variant `inbound · outbound`. When cloudflared is running with a
+template names each config by inbound name; `{outbound}` renders the selected member. When cloudflared is running with a
 hostname, WS inbounds gain an extra `· CF` variant link (host:443 via the
 Cloudflare edge). HTTP: `GET /sub/<token>`.
 

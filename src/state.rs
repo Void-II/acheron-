@@ -86,7 +86,7 @@ fn redact(j: &J) -> J {
 
 pub fn user_public(state: &State, u: &crate::model::User) -> J {
     // Attached outbounds = members of the user's own group (read-back
-    // for the panel's attach UI; sub variants are generated per member).
+    // for the panel's attach UI; sub config routes via the group).
     let attached: Vec<String> = state
         .find_group(&u.outbound_group)
         .map(|g| {

@@ -1327,7 +1327,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.2.1 — CLI/API-only server panel (sing-box core)
+acheron 0.2.2 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output
@@ -1340,7 +1340,7 @@ Commands:
         [--traffic-limit-bytes N] [--outbound-group G] [--enabled true|false]
         [--rotate-token] [--rotate-uuid] [--secrets]
         attach outbounds: --json '{\"outbounds\":[\"direct\",\"socks1\"]}'
-        (dedicated user-<id> group; sub gets one config per member)
+        (dedicated user-<id> group; one config per inbound, same UUID)
   inbounds list|get|create|edit|remove|enable|disable [id]
         [--name N] [--protocol P] [--port N] [--sni S] [--path /ws]
         [--service-name S] [--host H] [--outbound-group G]

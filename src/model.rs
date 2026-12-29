@@ -63,38 +63,6 @@ pub fn mtproto_secret_rand(secret: &str) -> Option<&str> {
     }
 }
 
-/// Per-outbound variant credential for a user: a UUID derived from the
-/// user's uuid + the outbound id (SHA-256, version/variant bits set).
-/// Each attached outbound gets a distinct credential, so sing-box can
-/// route by `auth_user` to exactly that outbound; the same derivation is
-/// used in sub links and in the generated inbound user list, so they
-/// always agree. Rotating the user uuid rotates every variant; renaming
-/// an outbound (id unchanged) keeps its credential.
-pub fn variant_credential(user: &User, outbound: &Outbound) -> String {
-    let seed = format!(
-        "acheron-variant-v1\0{}\0{}",
-        user.uuid.trim().to_lowercase(),
-        outbound.id
-    );
-    let hash = util::sha256(seed.as_bytes());
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&hash[..16]);
-    b[6] = (b[6] & 0x0f) | 0x50; // version 5 style
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
-        b[13], b[14], b[15]
-    )
-}
-
-/// sing-box `auth_user` name for a (user, outbound) variant. Ids are
-/// unique slugs, so this is unambiguous and ASCII even when display
-/// names carry emoji.
-pub fn variant_auth_name(user: &User, outbound: &Outbound) -> String {
-    format!("{}#{}", user.id, outbound.id)
-}
-
 pub const OUTBOUND_KINDS: &[&str] = &[
     "direct", "socks", "http", "wireguard", "awg", "openvpn", "xray", "tor", "psiphon", "warp",
 ];
@@ -1187,28 +1155,6 @@ mod tests {
         assert!(st.validate().unwrap_err().contains("strategy"));
     }
 
-    #[test]
-    fn variant_credentials_distinct_and_stable() {
-        let user = User {
-            id: "u1".to_string(),
-            name: "Mahdi".to_string(),
-            uuid: "11111111-2222-4333-8444-555555555555".to_string(),
-            ..User::default()
-        };
-        let direct = Outbound { id: "direct".into(), name: "Direct".into(), ..Outbound::default() };
-        let socks = Outbound { id: "s1".into(), name: "Socks".into(), ..Outbound::default() };
-        let a = variant_credential(&user, &direct);
-        let b = variant_credential(&user, &socks);
-        assert_ne!(a, b);
-        assert_ne!(a, user.uuid);
-        assert_eq!(a, variant_credential(&user, &direct)); // stable
-        assert_eq!(a.len(), 36);
-        assert_eq!(&a[14..15], "5");
-        // Renaming the outbound keeps the credential (id-based).
-        let renamed = Outbound { name: "Renamed".into(), ..direct.clone() };
-        assert_eq!(a, variant_credential(&user, &renamed));
-        assert_eq!(variant_auth_name(&user, &socks), "u1#s1");
-    }
 
     #[test]
     fn emoji_name_roundtrip() {
