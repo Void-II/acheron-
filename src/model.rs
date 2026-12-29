@@ -2,8 +2,16 @@
 //!
 //! Conventions:
 //! - `port` fields are `u16` (0 = unset where that makes sense).
-//! - `outbound_group` / group `members` / `selected` store ids; lookup
-//!   helpers also accept names so CLI input can use either.
+//! - Routing is direct attachment, no groups: `User.outbounds` /
+//!   `Inbound.outbounds` list attached outbound ids, with
+//!   `selected_outbound` (selector default) and `routing_mode`
+//!   (`selector`|`urltest`|`fallback`). Effective routing for a
+//!   (user, inbound) pair: the user's attachment wins, then the
+//!   inbound's, then the `direct` outbound. Lookup helpers accept
+//!   ids or names so CLI input can use either; stored values are ids.
+//! - Old state files with `groups[]` + `outbound_group` references
+//!   are migrated in `State::from_json` (see there); the group
+//!   concept does not exist anywhere else.
 //! - `Settings.port` is a stored default for new inbounds / panel use; link
 //!   generation always uses each inbound's own port.
 //! - `State.sandbox` flags sandbox/no-root deployments (informational).
@@ -79,6 +87,21 @@ pub const OUTBOUND_KINDS: &[&str] = &[
 
 pub const DNS_KINDS: &[&str] = &["dnstt", "slipstream", "vaydns"];
 
+pub const ROUTING_MODES: &[&str] = &["selector", "urltest", "fallback"];
+
+fn str_list(j: &J, key: &str) -> Vec<String> {
+    j.get_arr(key)
+        .iter()
+        .map(|v| v.as_str().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn routing_mode_of(j: &J) -> String {
+    let m = j.get_str("routing_mode");
+    if m.is_empty() { "selector".to_string() } else { m.to_string() }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct User {
     pub id: String,
@@ -90,7 +113,12 @@ pub struct User {
     pub used_bytes: i64,
     pub sub_enabled: bool,
     pub sub_token: String,
-    pub outbound_group: String, // "" = inherit inbound
+    /// Attached outbound ids; empty = inherit the inbound's attachment.
+    pub outbounds: Vec<String>,
+    /// Selector default; must be one of `outbounds` ("" = first).
+    pub selected_outbound: String,
+    /// selector|urltest|fallback
+    pub routing_mode: String,
     pub created: i64,
 }
 
@@ -106,7 +134,9 @@ impl Default for User {
             used_bytes: 0,
             sub_enabled: true,
             sub_token: String::new(),
-            outbound_group: String::new(),
+            outbounds: Vec::new(),
+            selected_outbound: String::new(),
+            routing_mode: "selector".to_string(),
             created: 0,
         }
     }
@@ -134,7 +164,9 @@ impl User {
             ("used_bytes", n(self.used_bytes)),
             ("sub_enabled", b(self.sub_enabled)),
             ("sub_token", s(&self.sub_token)),
-            ("outbound_group", s(&self.outbound_group)),
+            ("outbounds", arr(self.outbounds.iter().map(|o| s(o)).collect())),
+            ("selected_outbound", s(&self.selected_outbound)),
+            ("routing_mode", s(&self.routing_mode)),
             ("created", n(self.created)),
         ])
     }
@@ -153,7 +185,9 @@ impl User {
                 .map(|v| v.as_bool())
                 .unwrap_or(d.sub_enabled),
             sub_token: j.get_str("sub_token").to_string(),
-            outbound_group: j.get_str("outbound_group").to_string(),
+            outbounds: str_list(j, "outbounds"),
+            selected_outbound: j.get_str("selected_outbound").to_string(),
+            routing_mode: routing_mode_of(j),
             created: j.get_i64("created"),
         }
     }
@@ -170,7 +204,12 @@ pub struct Inbound {
     pub path: String,
     pub service_name: String,
     pub host: String,
-    pub outbound_group: String,
+    /// Attached outbound ids; empty = fall back to `direct`.
+    pub outbounds: Vec<String>,
+    /// Selector default; must be one of `outbounds` ("" = first).
+    pub selected_outbound: String,
+    /// selector|urltest|fallback
+    pub routing_mode: String,
     /// Lowercase hex SHA-256 of the cert DER ("" if no cert yet).
     pub cert_fingerprint: String,
     pub cert_pem: String,
@@ -193,7 +232,9 @@ impl Default for Inbound {
             path: String::new(),
             service_name: String::new(),
             host: String::new(),
-            outbound_group: String::new(),
+            outbounds: Vec::new(),
+            selected_outbound: String::new(),
+            routing_mode: "selector".to_string(),
             cert_fingerprint: String::new(),
             cert_pem: String::new(),
             cert_key_pem: String::new(),
@@ -255,7 +296,9 @@ impl Inbound {
             ("path", s(&self.path)),
             ("service_name", s(&self.service_name)),
             ("host", s(&self.host)),
-            ("outbound_group", s(&self.outbound_group)),
+            ("outbounds", arr(self.outbounds.iter().map(|o| s(o)).collect())),
+            ("selected_outbound", s(&self.selected_outbound)),
+            ("routing_mode", s(&self.routing_mode)),
             ("cert_fingerprint", s(&self.cert_fingerprint)),
             ("cert_pem", s(&self.cert_pem)),
             ("cert_key_pem", s(&self.cert_key_pem)),
@@ -277,7 +320,9 @@ impl Inbound {
             path: j.get_str("path").to_string(),
             service_name: j.get_str("service_name").to_string(),
             host: j.get_str("host").to_string(),
-            outbound_group: j.get_str("outbound_group").to_string(),
+            outbounds: str_list(j, "outbounds"),
+            selected_outbound: j.get_str("selected_outbound").to_string(),
+            routing_mode: routing_mode_of(j),
             cert_fingerprint: j.get_str("cert_fingerprint").to_string(),
             cert_pem: j.get_str("cert_pem").to_string(),
             cert_key_pem: j.get_str("cert_key_pem").to_string(),
@@ -439,57 +484,6 @@ impl Outbound {
             wg_config: j.get_str("wg_config").to_string(),
             ovpn_config: j.get_str("ovpn_config").to_string(),
             extra: j.get("extra").cloned().unwrap_or_else(|| J::Obj(Vec::new())),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Group {
-    pub id: String,
-    pub name: String,
-    pub strategy: String, // urltest|selector|fallback
-    pub members: Vec<String>,
-    pub selected: String,
-}
-
-impl Default for Group {
-    fn default() -> Self {
-        Group {
-            id: String::new(),
-            name: String::new(),
-            strategy: "selector".to_string(),
-            members: Vec::new(),
-            selected: String::new(),
-        }
-    }
-}
-
-impl Group {
-    pub fn to_json(&self) -> J {
-        obj(vec![
-            ("id", s(&self.id)),
-            ("name", s(&self.name)),
-            ("strategy", s(&self.strategy)),
-            ("members", arr(self.members.iter().map(|m| s(m)).collect())),
-            ("selected", s(&self.selected)),
-        ])
-    }
-    pub fn from_json(j: &J) -> Group {
-        let d = Group::default();
-        Group {
-            id: j.get_str("id").to_string(),
-            name: j.get_str("name").to_string(),
-            strategy: {
-                let v = j.get_str("strategy");
-                if v.is_empty() { d.strategy.clone() } else { v.to_string() }
-            },
-            members: j
-                .get_arr("members")
-                .iter()
-                .map(|m| m.as_str().to_string())
-                .filter(|m| !m.is_empty())
-                .collect(),
-            selected: j.get_str("selected").to_string(),
         }
     }
 }
@@ -663,7 +657,6 @@ pub struct State {
     pub users: Vec<User>,
     pub inbounds: Vec<Inbound>,
     pub outbounds: Vec<Outbound>,
-    pub groups: Vec<Group>,
     pub settings: Settings,
     pub dns_tunnels: Vec<DnsTunnel>,
     pub cloudflared: Cloudflared,
@@ -683,10 +676,34 @@ impl Default for State {
     }
 }
 
+/// Resolved routing for one (user, inbound) pair or one entity:
+/// enabled attached members + selector default + mode. `owner`
+/// (`user-<id>` / `inbound-<id>` / `default`) names the sing-box
+/// selector/urltest outbound tag (`route-<owner>`); it is an
+/// internal tag, never a user-visible group name.
+#[derive(Clone, Debug)]
+pub struct Routing<'a> {
+    pub owner: String,
+    pub members: Vec<&'a Outbound>,
+    pub selected: String,
+    pub mode: String,
+}
+
+impl Routing<'_> {
+    /// Selected member if still enabled/attached, else first member.
+    pub fn selected_outbound(&self) -> Option<&Outbound> {
+        self.members
+            .iter()
+            .find(|o| o.id == self.selected)
+            .copied()
+            .or_else(|| self.members.first().copied())
+    }
+}
+
 impl State {
     pub fn default_state() -> State {
         State {
-            version: 1,
+            version: 2,
             users: Vec::new(),
             inbounds: Vec::new(),
             outbounds: vec![Outbound {
@@ -695,13 +712,6 @@ impl State {
                 kind: "direct".to_string(),
                 enabled: true,
                 ..Outbound::default()
-            }],
-            groups: vec![Group {
-                id: "default".to_string(),
-                name: "Default".to_string(),
-                strategy: "selector".to_string(),
-                members: vec!["direct".to_string()],
-                selected: "direct".to_string(),
             }],
             settings: Settings::default(),
             dns_tunnels: Vec::new(),
@@ -728,7 +738,6 @@ impl State {
             ("users", arr(self.users.iter().map(|u| u.to_json()).collect())),
             ("inbounds", arr(self.inbounds.iter().map(|i| i.to_json()).collect())),
             ("outbounds", arr(self.outbounds.iter().map(|o| o.to_json()).collect())),
-            ("groups", arr(self.groups.iter().map(|g| g.to_json()).collect())),
             ("settings", self.settings.to_json()),
             ("dns_tunnels", arr(self.dns_tunnels.iter().map(|d| d.to_json()).collect())),
             ("cloudflared", self.cloudflared.to_json()),
@@ -743,7 +752,7 @@ impl State {
     pub fn from_json(j: &J) -> State {
         let d = State::default_state();
         let has = |k: &str| j.get(k).is_some();
-        State {
+        let mut state = State {
             version: if has("version") { j.get_i64("version") } else { d.version },
             users: j.get_arr("users").iter().map(User::from_json).collect(),
             inbounds: j.get_arr("inbounds").iter().map(Inbound::from_json).collect(),
@@ -751,11 +760,6 @@ impl State {
                 j.get_arr("outbounds").iter().map(Outbound::from_json).collect()
             } else {
                 d.outbounds.clone()
-            },
-            groups: if has("groups") {
-                j.get_arr("groups").iter().map(Group::from_json).collect()
-            } else {
-                d.groups.clone()
             },
             settings: j
                 .get("settings")
@@ -771,6 +775,165 @@ impl State {
             ssh_port: j.get_i64("ssh_port").clamp(0, 65535) as u16,
             public_host: j.get_str("public_host").to_string(),
             sandbox: j.get_bool("sandbox"),
+        };
+        state.migrate_legacy_groups(j);
+        state.heal_routing();
+        state
+    }
+
+    /// Migrate a pre-0.2.4 state document (`groups[]` +
+    /// `user.outbound_group` / `inbound.outbound_group`, e.g. a
+    /// panel-created `panel-user-x` group) to direct attachment:
+    /// each referencing user/inbound gets the group's members as its
+    /// `outbounds`, its `selected` as `selected_outbound` and its
+    /// strategy as `routing_mode` (selector|urltest|fallback).
+    /// The old default group (id/name "default", else first group)
+    /// is copied onto every inbound without its own attachment, so
+    /// users relying on it keep exactly the same routing (a user's
+    /// own attachment still wins over the inbound's). Unreferenced
+    /// non-default groups defined no routing and are dropped.
+    /// Entities that already carry `outbounds` are left alone.
+    /// UUIDs are never touched.
+    fn migrate_legacy_groups(&mut self, j: &J) {
+        // (id, name, strategy, members, selected)
+        let groups: Vec<(String, String, String, Vec<String>, String)> = j
+            .get_arr("groups")
+            .iter()
+            .map(|g| {
+                (
+                    g.get_str("id").to_string(),
+                    g.get_str("name").to_string(),
+                    {
+                        let s = g.get_str("strategy");
+                        if s.is_empty() { "selector".to_string() } else { s.to_string() }
+                    },
+                    str_list(g, "members"),
+                    g.get_str("selected").to_string(),
+                )
+            })
+            .collect();
+        let user_refs: Vec<String> = j
+            .get_arr("users")
+            .iter()
+            .map(|u| u.get_str("outbound_group").to_string())
+            .collect();
+        let inbound_refs: Vec<String> = j
+            .get_arr("inbounds")
+            .iter()
+            .map(|i| i.get_str("outbound_group").to_string())
+            .collect();
+        if groups.is_empty()
+            && user_refs.iter().all(|r| r.is_empty())
+            && inbound_refs.iter().all(|r| r.is_empty())
+        {
+            return;
+        }
+        let find = |key: &str| {
+            if key.is_empty() {
+                return None;
+            }
+            groups
+                .iter()
+                .find(|g| g.0 == key || g.1 == key)
+                .or_else(|| groups.iter().find(|g| g.1.eq_ignore_ascii_case(key)))
+        };
+        for (u, r) in self.users.iter_mut().zip(user_refs.iter()) {
+            if u.outbounds.is_empty() {
+                if let Some(g) = find(r) {
+                    u.outbounds = g.3.clone();
+                    u.selected_outbound = g.4.clone();
+                    u.routing_mode = g.2.clone();
+                }
+            }
+        }
+        for (i, r) in self.inbounds.iter_mut().zip(inbound_refs.iter()) {
+            if i.outbounds.is_empty() {
+                if let Some(g) = find(r) {
+                    i.outbounds = g.3.clone();
+                    i.selected_outbound = g.4.clone();
+                    i.routing_mode = g.2.clone();
+                }
+            }
+        }
+        // Default group -> inbounds still without an attachment.
+        let default_group = find("default").or_else(|| groups.first());
+        if let Some(g) = default_group {
+            if self.inbounds.is_empty() {
+                for u in self.users.iter_mut() {
+                    if u.outbounds.is_empty() {
+                        u.outbounds = g.3.clone();
+                        u.selected_outbound = g.4.clone();
+                        u.routing_mode = g.2.clone();
+                    }
+                }
+            } else {
+                for i in self.inbounds.iter_mut() {
+                    if i.outbounds.is_empty() {
+                        i.outbounds = g.3.clone();
+                        i.selected_outbound = g.4.clone();
+                        i.routing_mode = g.2.clone();
+                    }
+                }
+            }
+        }
+        if self.version < 2 {
+            self.version = 2;
+        }
+    }
+
+    /// Normalize attachments written by older/buggy clients: member
+    /// names become ids, unknown/duplicate entries are dropped, an
+    /// invalid `selected_outbound` resets to the first attached
+    /// outbound, an invalid `routing_mode` resets to `selector`.
+    /// Runs on every load (from_json) so a hand-edited state cannot
+    /// wedge every mutation/sync in validation.
+    pub fn heal_routing(&mut self) {
+        let resolve = |state: &State, list: &mut Vec<String>, selected: &mut String, mode: &mut String| {
+            let mut out: Vec<String> = Vec::new();
+            for m in list.iter() {
+                if let Some(o) = state.find_outbound(m) {
+                    if !out.contains(&o.id) {
+                        out.push(o.id.clone());
+                    }
+                }
+            }
+            *list = out;
+            if let Some(o) = state.find_outbound(selected) {
+                *selected = o.id.clone();
+            }
+            if !list.contains(selected) {
+                *selected = list.first().cloned().unwrap_or_default();
+            }
+            if !ROUTING_MODES.contains(&mode.as_str()) {
+                *mode = "selector".to_string();
+            }
+        };
+        // Borrow split: collect entity routing, heal against &self.
+        let mut users: Vec<(Vec<String>, String, String)> = self
+            .users
+            .iter()
+            .map(|u| (u.outbounds.clone(), u.selected_outbound.clone(), u.routing_mode.clone()))
+            .collect();
+        for (list, selected, mode) in users.iter_mut() {
+            resolve(self, list, selected, mode);
+        }
+        for (u, (list, selected, mode)) in self.users.iter_mut().zip(users) {
+            u.outbounds = list;
+            u.selected_outbound = selected;
+            u.routing_mode = mode;
+        }
+        let mut inbounds: Vec<(Vec<String>, String, String)> = self
+            .inbounds
+            .iter()
+            .map(|i| (i.outbounds.clone(), i.selected_outbound.clone(), i.routing_mode.clone()))
+            .collect();
+        for (list, selected, mode) in inbounds.iter_mut() {
+            resolve(self, list, selected, mode);
+        }
+        for (i, (list, selected, mode)) in self.inbounds.iter_mut().zip(inbounds) {
+            i.outbounds = list;
+            i.selected_outbound = selected;
+            i.routing_mode = mode;
         }
     }
 
@@ -793,41 +956,12 @@ impl State {
             .find(|o| o.id == key || o.name == key)
             .or_else(|| self.outbounds.iter().find(|o| o.name.eq_ignore_ascii_case(key)))
     }
-    pub fn find_group(&self, key: &str) -> Option<&Group> {
-        if key.is_empty() {
-            return None;
-        }
-        self.groups
-            .iter()
-            .find(|g| g.id == key || g.name == key)
-            .or_else(|| self.groups.iter().find(|g| g.name.eq_ignore_ascii_case(key)))
-    }
-    pub fn find_dns_tunnel(&self, key: &str) -> Option<&DnsTunnel> {
-        self.dns_tunnels
-            .iter()
-            .find(|d| d.id == key || d.name == key)
-            .or_else(|| self.dns_tunnels.iter().find(|d| d.name.eq_ignore_ascii_case(key)))
-    }
-
-    /// The default routing group: id/name "default", else the first group.
-    pub fn default_group(&self) -> Option<&Group> {
-        self.find_group("default").or_else(|| self.groups.first())
-    }
-
-    /// Effective outbound group for a (user, inbound) pair: the user's
-    /// attached group wins, then the inbound's, then the default group.
-    pub fn effective_group(&self, user: &User, inbound: &Inbound) -> Option<&Group> {
-        self.find_group(&user.outbound_group)
-            .or_else(|| self.find_group(&inbound.outbound_group))
-            .or_else(|| self.default_group())
-    }
-
-    /// Enabled member outbounds of a group, resolved and de-duplicated,
-    /// in member order. Disabled/missing members are excluded, so a
-    /// variant for them is never generated (fail-closed).
-    pub fn group_members<'a>(&'a self, group: &Group) -> Vec<&'a Outbound> {
+    /// Enabled attached outbounds of one entity, resolved and
+    /// de-duplicated in attachment order. Disabled/missing entries
+    /// are excluded, so a variant for them is never generated.
+    pub fn attached_outbounds<'a>(&'a self, attached: &[String]) -> Vec<&'a Outbound> {
         let mut out: Vec<&Outbound> = Vec::new();
-        for m in &group.members {
+        for m in attached {
             if let Some(o) = self.find_outbound(m) {
                 if o.enabled && !out.iter().any(|x| x.id == o.id) {
                     out.push(o);
@@ -835,6 +969,35 @@ impl State {
             }
         }
         out
+    }
+
+    /// Effective routing for a (user, inbound) pair: the user's
+    /// attachment wins, then the inbound's, then `direct`. An
+    /// attachment whose outbounds are all disabled yields an empty
+    /// member list (fail-closed), never a fall-through.
+    pub fn effective_routing<'a>(&'a self, user: &User, inbound: &Inbound) -> Routing<'a> {
+        if !user.outbounds.is_empty() {
+            return Routing {
+                owner: format!("user-{}", user.id),
+                members: self.attached_outbounds(&user.outbounds),
+                selected: user.selected_outbound.clone(),
+                mode: user.routing_mode.clone(),
+            };
+        }
+        if !inbound.outbounds.is_empty() {
+            return Routing {
+                owner: format!("inbound-{}", inbound.id),
+                members: self.attached_outbounds(&inbound.outbounds),
+                selected: inbound.selected_outbound.clone(),
+                mode: inbound.routing_mode.clone(),
+            };
+        }
+        Routing {
+            owner: "default".to_string(),
+            members: self.attached_outbounds(&["direct".to_string()]),
+            selected: "direct".to_string(),
+            mode: "selector".to_string(),
+        }
     }
 
     /// Self-heal Reality SNI and MTProto domain/secret in place.
@@ -878,20 +1041,30 @@ impl State {
 
     /// Generate/prune stored random WS variant paths
     /// (extra.variant_paths[outbound_id] = "/<random>"). One stable path
-    /// per (WS inbound, outbound) for every outbound that is a member of
-    /// any group; generated once, kept across syncs, pruned when the
-    /// outbound leaves every group or is deleted (re-adding regenerates).
-    /// Called from singbox::prepare (sync) only, so paths are persisted
-    /// before any sub link can carry them.
+    /// per (WS inbound, outbound) for every outbound attached to any
+    /// user or inbound (plus `direct`, the implicit default); generated
+    /// once, kept across syncs, pruned when the outbound is detached
+    /// everywhere or deleted (re-attaching regenerates). Called from
+    /// singbox::prepare (sync) only, so paths are persisted before any
+    /// sub link can carry them.
     pub fn heal_variant_paths(&mut self) {
         let mut desired: Vec<String> = Vec::new();
-        for g in &self.groups {
-            for m in &g.members {
-                if let Some(o) = self.find_outbound(m) {
-                    if !desired.contains(&o.id) {
-                        desired.push(o.id.clone());
-                    }
+        let attached: Vec<&String> = self
+            .users
+            .iter()
+            .flat_map(|u| u.outbounds.iter())
+            .chain(self.inbounds.iter().flat_map(|i| i.outbounds.iter()))
+            .collect();
+        for m in attached {
+            if let Some(o) = self.find_outbound(m) {
+                if !desired.contains(&o.id) {
+                    desired.push(o.id.clone());
                 }
+            }
+        }
+        if let Some(o) = self.find_outbound("direct") {
+            if !desired.contains(&o.id) {
+                desired.push(o.id.clone());
             }
         }
         for i in &mut self.inbounds {
@@ -972,6 +1145,45 @@ impl State {
         out
     }
 
+    fn check_attachment(
+        &self,
+        what: &str,
+        name: &str,
+        attached: &[String],
+        selected: &str,
+        mode: &str,
+    ) -> Result<(), String> {
+        if !ROUTING_MODES.contains(&mode) {
+            return Err(format!(
+                "{} '{}' has invalid routing_mode '{}' (selector|urltest|fallback)",
+                what, name, mode
+            ));
+        }
+        for m in attached {
+            if self.find_outbound(m).is_none() {
+                return Err(format!(
+                    "{} '{}' attached outbound '{}' does not exist",
+                    what, name, m
+                ));
+            }
+        }
+        if !selected.is_empty()
+            && !attached.iter().any(|m| {
+                m == selected
+                    || self
+                        .find_outbound(m)
+                        .map(|o| o.name == selected)
+                        .unwrap_or(false)
+            })
+        {
+            return Err(format!(
+                "{} '{}' selected_outbound '{}' is not attached",
+                what, name, selected
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_reserved(&self.known_reserved_ports())
     }
@@ -1018,15 +1230,11 @@ impl State {
             self.outbounds.iter().map(|o| (o.id.as_str(), o.name.as_str())).collect(),
         )?;
         check_collection(
-            "group",
-            self.groups.iter().map(|g| (g.id.as_str(), g.name.as_str())).collect(),
-        )?;
-        check_collection(
             "dns tunnel",
             self.dns_tunnels.iter().map(|d| (d.id.as_str(), d.name.as_str())).collect(),
         )?;
 
-        // Users: uuid present and unique; group reference resolves.
+        // Users: uuid present and unique; attachment resolves.
         let mut uuids: Vec<&str> = Vec::new();
         for u in &self.users {
             if u.uuid.trim().is_empty() {
@@ -1036,12 +1244,7 @@ impl State {
                 return Err(format!("duplicate user uuid (user '{}')", u.name));
             }
             uuids.push(&u.uuid);
-            if !u.outbound_group.is_empty() && self.find_group(&u.outbound_group).is_none() {
-                return Err(format!(
-                    "user '{}' references unknown outbound group '{}'",
-                    u.name, u.outbound_group
-                ));
-            }
+            self.check_attachment("user", &u.name, &u.outbounds, &u.selected_outbound, &u.routing_mode)?;
         }
 
         // Ports: every inbound (any protocol, enabled or not — one
@@ -1093,12 +1296,7 @@ impl State {
             let owner = format!("inbound '{}' ({})", i.name, i.protocol);
             check_port(&owner, i.port, &ports)?;
             ports.push((i.port, owner));
-            if !i.outbound_group.is_empty() && self.find_group(&i.outbound_group).is_none() {
-                return Err(format!(
-                    "inbound '{}' references unknown outbound group '{}'",
-                    i.name, i.outbound_group
-                ));
-            }
+            self.check_attachment("inbound", &i.name, &i.outbounds, &i.selected_outbound, &i.routing_mode)?;
         }
         for d in &self.dns_tunnels {
             if !DNS_KINDS.contains(&d.kind.as_str()) {
@@ -1115,31 +1313,6 @@ impl State {
         for o in &self.outbounds {
             if !OUTBOUND_KINDS.contains(&o.kind.as_str()) {
                 return Err(format!("outbound '{}' has unknown kind '{}'", o.name, o.kind));
-            }
-        }
-
-        for g in &self.groups {
-            if !matches!(g.strategy.as_str(), "urltest" | "selector" | "fallback") {
-                return Err(format!("group '{}' has invalid strategy '{}'", g.name, g.strategy));
-            }
-            for m in &g.members {
-                if self.find_outbound(m).is_none() {
-                    return Err(format!("group '{}' member '{}' does not exist", g.name, m));
-                }
-            }
-            if !g.selected.is_empty()
-                && !g.members.iter().any(|m| {
-                    m == &g.selected
-                        || self
-                            .find_outbound(m)
-                            .map(|o| o.name == g.selected)
-                            .unwrap_or(false)
-                })
-            {
-                return Err(format!(
-                    "group '{}' selected '{}' is not a member",
-                    g.name, g.selected
-                ));
             }
         }
 
@@ -1175,7 +1348,7 @@ mod tests {
         let st = State::default_state();
         st.validate().unwrap();
         assert_eq!(st.outbounds[0].kind, "direct");
-        assert_eq!(st.groups[0].id, "default");
+        assert_eq!(st.version, 2);
         let back = State::from_json(&J::parse(&st.to_json().stringify()).unwrap());
         assert_eq!(st, back);
     }
@@ -1219,14 +1392,87 @@ mod tests {
         assert!(err.contains("SSH port 25291"), "{}", err);
 
         st.engine_port = 0;
-        st.groups[0].members = vec!["missing".to_string()];
+        st.inbounds = vec![inbound("a", 8443)];
+        st.inbounds[0].outbounds = vec!["missing".to_string()];
         assert!(st.validate().unwrap_err().contains("does not exist"));
 
-        st.groups[0].members = vec!["direct".to_string()];
-        st.groups[0].strategy = "bogus".to_string();
-        assert!(st.validate().unwrap_err().contains("strategy"));
+        st.inbounds[0].outbounds = vec!["direct".to_string()];
+        st.inbounds[0].routing_mode = "bogus".to_string();
+        assert!(st.validate().unwrap_err().contains("routing_mode"));
+
+        st.inbounds[0].routing_mode = "selector".to_string();
+        st.inbounds[0].selected_outbound = "other".to_string();
+        assert!(st.validate().unwrap_err().contains("not attached"));
     }
 
+
+    #[test]
+    fn legacy_group_state_migrates_to_attachment() {
+        // Old shape: groups[] + outbound_group refs (panel-user-x),
+        // default group relied on by the inbound-less path.
+        let doc = J::parse(
+            r#"{
+              "version": 1,
+              "users": [
+                {"id":"x","name":"x","uuid":"11111111-2222-4333-8444-555555555555",
+                 "sub_token":"tok","outbound_group":"panel-user-x"},
+                {"id":"y","name":"y","uuid":"22222222-2222-4333-8444-555555555555",
+                 "sub_token":"tok2","outbound_group":""}
+              ],
+              "inbounds": [
+                {"id":"ws","name":"WS","protocol":"vless-ws","port":25571,
+                 "path":"/ws","outbound_group":""},
+                {"id":"re","name":"RE","protocol":"vless-reality","port":25590,
+                 "sni":"www.microsoft.com","outbound_group":"fast"}
+              ],
+              "outbounds": [
+                {"id":"direct","name":"Direct","kind":"direct","enabled":true},
+                {"id":"socks1","name":"Socks","kind":"socks","enabled":true,
+                 "host":"127.0.0.1","port":1080}
+              ],
+              "groups": [
+                {"id":"default","name":"Default","strategy":"selector",
+                 "members":["direct"],"selected":"direct"},
+                {"id":"panel-user-x","name":"panel-user-x","strategy":"urltest",
+                 "members":["direct","socks1"],"selected":"socks1"},
+                {"id":"fast","name":"Fast","strategy":"fallback",
+                 "members":["socks1","direct"],"selected":"direct"},
+                {"id":"unused","name":"Unused","strategy":"selector",
+                 "members":["direct"],"selected":"direct"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let st = State::from_json(&doc);
+        // User attachment from its panel group; UUID untouched.
+        assert_eq!(st.users[0].outbounds, vec!["direct", "socks1"]);
+        assert_eq!(st.users[0].selected_outbound, "socks1");
+        assert_eq!(st.users[0].routing_mode, "urltest");
+        assert_eq!(st.users[0].uuid, "11111111-2222-4333-8444-555555555555");
+        // User without a group inherits (empty attachment).
+        assert!(st.users[1].outbounds.is_empty());
+        // Inbound with a group gets it; inbound without gets default.
+        assert_eq!(st.inbounds[1].outbounds, vec!["socks1", "direct"]);
+        assert_eq!(st.inbounds[1].routing_mode, "fallback");
+        assert_eq!(st.inbounds[0].outbounds, vec!["direct"]);
+        assert_eq!(st.inbounds[0].selected_outbound, "direct");
+        assert_eq!(st.version, 2);
+        st.validate().unwrap();
+        // Serialized form has no group concept left.
+        let text = st.to_json().stringify();
+        assert!(!text.contains("groups"), "{}", text);
+        assert!(!text.contains("outbound_group"), "{}", text);
+        assert!(!text.contains("panel-user-x"), "{}", text);
+        // Effective routing: user wins over inbound; y inherits inbound.
+        let r = st.effective_routing(&st.users[0], &st.inbounds[0]);
+        assert_eq!(r.members.len(), 2);
+        assert_eq!(r.selected_outbound().unwrap().id, "socks1");
+        let r = st.effective_routing(&st.users[1], &st.inbounds[1]);
+        assert_eq!(r.mode, "fallback");
+        // Roundtrip is stable (no re-migration drift).
+        let back = State::from_json(&J::parse(&text).unwrap());
+        assert_eq!(st, back);
+    }
 
     #[test]
     fn emoji_name_roundtrip() {

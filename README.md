@@ -1,4 +1,4 @@
-# Acheron v0.2.3
+# Acheron v0.2.4
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -9,7 +9,7 @@ hosts where you have SSH + a few ports and nothing else. A separate panel
 ## What it does
 
 - **Users** with UUID, enable/disable, expiry, traffic limit, per-user sub
-  token, per-user outbound group.
+  token, directly attached outbounds.
 - **Inbounds**: VLESS Reality / WS / gRPC, VMess WS / TCP, Trojan,
   Shadowsocks, AnyTLS, Hysteria2, TUIC, MTProto (fake-TLS via pinned
   `mtg` sidecar, `tg://proxy` link in plain/base64 subs). TLS inbounds get
@@ -18,15 +18,18 @@ hosts where you have SSH + a few ports and nothing else. A separate panel
   `www.microsoft.com` and self-heals if empty/IP/own hostname.
 - **Outbounds**: direct, SOCKS, HTTP, WireGuard (multi-profile, urltest),
   AmneziaWG (wireproxy-awg), OpenVPN, Xray, Tor, Psiphon, WARP.
-  **Groups**: urltest / selector / fallback over outbound ids, per-inbound
-  and per-user routing, fail-closed (a group with no enabled members blocks
-  instead of leaking direct).
+  **Attachment** (no groups since 0.2.4): each user/inbound carries
+  `outbounds: [ids]` + `selected_outbound` + `routing_mode`
+  (selector/urltest/fallback); user attachment wins over inbound, empty
+  inbound attachment = direct, fail-closed (no enabled attached outbound
+  blocks instead of leaking direct). Old `groups[]` state migrates
+  automatically on load.
 - **Subscriptions**: base64 / plain / sing-box JSON / Clash, emoji remarks,
   remark template, Cloudflare variants when a cloudflared tunnel is up.
   WS inbounds also emit one config per attached outbound member — same
   user UUID, remark `inbound · outbound`, random stored path demuxed by
   an Xray front (`wsfront` service) to exactly that outbound; base path
-  keeps group-selected routing. Reality/gRPC: base config only.
+  keeps attachment-selected routing. Reality/gRPC: base config only.
 - **DNS tunnels**: dnstt / slipstream / vaydns servers with NS-delegation
   docs.
 - **Cloudflared**: quick (`*.trycloudflare.com`) or token/named tunnel
@@ -66,7 +69,7 @@ port/host/sandbox defaults on update.
 ## Layout (`$ACH_HOME`, default `~/.acheron`)
 
 ```
-state.json          all panel state (users/inbounds/outbounds/groups/…)
+state.json          all panel state (users/inbounds/outbounds/…)
 services.conf       install-time env snapshot
 install.sh          copy of the installer (used by self-update)
 bin/                acheron + downloaded helpers (sing-box, xray, …)
@@ -116,7 +119,7 @@ not — sync never claims verified when it is not.
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.2.3)
+## Honest stubs / limitations (v0.2.4)
 
 - Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
   and cloudflared (2026.12.2, with pinned per-arch SHA-256 from the

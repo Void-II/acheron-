@@ -10,7 +10,10 @@ pub fn state_path() -> PathBuf {
 }
 
 /// Load state.json; missing or unreadable/corrupt file yields the default
-/// state (direct outbound + default group) rather than failing.
+/// state (direct outbound) rather than failing. A pre-0.2.4 file
+/// (`groups[]` / `outbound_group`) is migrated to direct attachment by
+/// `State::from_json` and written back immediately, so the group
+/// concept leaves the disk on first load, not on some later mutation.
 pub fn load() -> State {
     let text = util::read_file_or(&state_path(), "");
     if text.trim().is_empty() {
@@ -18,38 +21,21 @@ pub fn load() -> State {
     }
     match J::parse(&text) {
         Ok(j) => {
+            let legacy = j.get("groups").is_some()
+                || j.get_arr("users")
+                    .iter()
+                    .any(|u| u.get("outbound_group").is_some())
+                || j.get_arr("inbounds")
+                    .iter()
+                    .any(|i| i.get("outbound_group").is_some());
             let mut st = State::from_json(&j);
-            heal_groups(&mut st);
             st.heal_inbounds();
+            if legacy {
+                let _ = save(&st);
+            }
             st
         }
         Err(_) => State::default_state(),
-    }
-}
-
-/// Self-heal group routing written by older/buggy clients: members that
-/// are not real outbounds (e.g. the group name itself) are dropped and
-/// an invalid `selected` resets to the first member, instead of every
-/// mutation/sync failing validation until hand-edited.
-fn heal_groups(st: &mut State) {
-    let outbound_ids: Vec<String> = st.outbounds.iter().map(|o| o.id.clone()).collect();
-    for g in &mut st.groups {
-        g.members.retain(|m| {
-            outbound_ids.iter().any(|id| id == m)
-                || st.outbounds.iter().any(|o| &o.name == m)
-        });
-        // Normalize member names to ids.
-        for m in &mut g.members {
-            if let Some(o) = st.outbounds.iter().find(|o| &o.name == m) {
-                *m = o.id.clone();
-            }
-        }
-        g.members.dedup();
-        let selected_ok = g.members.iter().any(|m| m == &g.selected)
-            || st.outbounds.iter().any(|o| o.name == g.selected && g.members.contains(&o.id));
-        if !selected_ok {
-            g.selected = g.members.first().cloned().unwrap_or_default();
-        }
     }
 }
 
@@ -85,18 +71,7 @@ fn redact(j: &J) -> J {
     }
 }
 
-pub fn user_public(state: &State, u: &crate::model::User) -> J {
-    // Attached outbounds = members of the user's own group (read-back
-    // for the panel's attach UI; sub config routes via the group).
-    let attached: Vec<String> = state
-        .find_group(&u.outbound_group)
-        .map(|g| {
-            g.members
-                .iter()
-                .filter_map(|m| state.find_outbound(m).map(|o| o.id.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
+pub fn user_public(_state: &State, u: &crate::model::User) -> J {
     obj(vec![
         ("id", s(&u.id)),
         ("name", s(&u.name)),
@@ -109,8 +84,9 @@ pub fn user_public(state: &State, u: &crate::model::User) -> J {
         ("sub_enabled", b(u.sub_enabled)),
         ("has_sub_token", b(!u.sub_token.is_empty())),
         ("has_uuid", b(!u.uuid.is_empty())),
-        ("outbound_group", s(&u.outbound_group)),
-        ("outbounds", arr(attached.iter().map(|m| s(m)).collect())),
+        ("outbounds", arr(u.outbounds.iter().map(|m| s(m)).collect())),
+        ("selected_outbound", s(&u.selected_outbound)),
+        ("routing_mode", s(&u.routing_mode)),
         ("created", n(u.created)),
     ])
 }
@@ -137,7 +113,9 @@ pub fn inbound_public(state: &State, i: &crate::model::Inbound) -> J {
         ("path", s(&i.path)),
         ("service_name", s(&i.service_name)),
         ("host", s(&i.host)),
-        ("outbound_group", s(&i.outbound_group)),
+        ("outbounds", arr(i.outbounds.iter().map(|m| s(m)).collect())),
+        ("selected_outbound", s(&i.selected_outbound)),
+        ("routing_mode", s(&i.routing_mode)),
         ("cert_fingerprint", s(&i.cert_fingerprint)),
         ("cert_pinned", b(!i.cert_fingerprint.is_empty())),
         ("has_cert", b(!i.cert_pem.is_empty() && !i.cert_key_pem.is_empty())),
@@ -184,17 +162,6 @@ pub fn outbound_public(o: &crate::model::Outbound) -> J {
     ])
 }
 
-pub fn group_public(g: &crate::model::Group) -> J {
-    obj(vec![
-        ("id", s(&g.id)),
-        ("name", s(&g.name)),
-        ("strategy", s(&g.strategy)),
-        ("members", arr(g.members.iter().map(|m| s(m)).collect())),
-        ("selected", s(&g.selected)),
-        ("member_count", n(g.members.len() as i64)),
-    ])
-}
-
 pub fn dns_tunnel_public(d: &crate::model::DnsTunnel) -> J {
     d.to_json()
 }
@@ -220,7 +187,6 @@ pub fn state_public(state: &State) -> J {
         ("users", arr(state.users.iter().map(|u| user_public(state, u)).collect())),
         ("inbounds", arr(state.inbounds.iter().map(|i| inbound_public(state, i)).collect())),
         ("outbounds", arr(state.outbounds.iter().map(outbound_public).collect())),
-        ("groups", arr(state.groups.iter().map(group_public).collect())),
         ("settings", settings_public(state)),
         ("dns_tunnels", arr(state.dns_tunnels.iter().map(dns_tunnel_public).collect())),
         ("cloudflared", cloudflared_public(state)),
@@ -326,14 +292,6 @@ pub fn restore(j: &J) -> Result<State, String> {
         }
     }
     used_ids.clear();
-    for g in &mut state.groups {
-        if g.id.is_empty() {
-            g.id = fresh_id(&g.name, &mut used_ids);
-        } else {
-            used_ids.push(g.id.clone());
-        }
-    }
-    used_ids.clear();
     for d in &mut state.dns_tunnels {
         if d.id.is_empty() {
             d.id = fresh_id(&d.name, &mut used_ids);
@@ -344,9 +302,8 @@ pub fn restore(j: &J) -> Result<State, String> {
     if state.outbounds.is_empty() {
         state.outbounds = State::default_state().outbounds;
     }
-    if state.groups.is_empty() {
-        state.groups = State::default_state().groups;
-    }
+    // Old backups migrate in from_json; re-heal after id generation.
+    state.heal_routing();
     state.heal_inbounds();
     state.validate()?;
     Ok(state)

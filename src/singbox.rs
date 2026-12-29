@@ -15,12 +15,17 @@
 //! - TLS inbounds reference cert files under etc/certs/<inbound-id>.crt/.key
 //!   (materialized by prepare/sync from the PEMs stored in state), because
 //!   sing-box `certificate_path`/`key_path` are unambiguous across versions.
-//! - sing-box has no "fallback" outbound: strategy `fallback` is emitted
-//!   as urltest with 10s interval and tolerance 0 (fast failover to the
-//!   currently fastest member), interrupt_exist_connections=false.
+//! - sing-box has no "fallback" outbound: routing_mode `fallback` is
+//!   emitted as urltest with 10s interval and tolerance 0 (fast
+//!   failover to the currently fastest member),
+//!   interrupt_exist_connections=false.
 //! - Each active user appears once per inbound with their own UUID.
-//!   Route rules send auth_user (user name) to their effective group
-//!   (selector selected / urltest / fallback); route.final is `block`.
+//!   Route rules send auth_user (user name) to their effective
+//!   attachment (user's outbounds, else inbound's, else direct) as a
+//!   selector/urltest outbound tagged `route-user-<id>` /
+//!   `route-inbound-<id>` / `route-default`; route.final is `block`.
+//!   There is no group concept in state/API/sub; these tags are
+//!   internal sing-box names only.
 //! - WS outbound variants: a WS inbound whose users have attached
 //!   outbounds gets one extra loopback sing-box inbound per outbound
 //!   (random stored path, same user UUIDs, route auth_user -> exactly
@@ -28,8 +33,14 @@
 //!   (services::sync_wsfront): VLESS/VMess TCP+TLS, ALPN http/1.1,
 //!   path fallbacks demux base + variant paths to the loopback
 //!   inbounds; unknown paths are rejected (fail-closed). Base path
-//!   keeps group-selected routing. gRPC/Reality get no variants.
-//! - Fail-closed: a group with no enabled members, and any outbound whose
+//!   keeps attachment-selected routing. gRPC/Reality get no variants.
+//!   The loopback WS inbounds declare no Host header: behind
+//!   cloudflared the Host is the tunnel hostname, direct it is the
+//!   inbound host — path + UUID are the demux/auth, Host must not
+//!   gate either hop. Xray fallbacks also cover `?ed=<n>` early-data
+//!   query forms (fallback path matching is exact, query included),
+//!   and the loopback transport accepts early data.
+//! - Fail-closed: an attachment with no enabled members, and any outbound whose
 //!   config is missing/invalid, is emitted as a `block` outbound under its
 //!   normal tag so route rules still resolve and traffic is dropped
 //!   instead of leaking direct.
@@ -55,8 +66,10 @@ pub fn inbound_tag(id: &str) -> String {
 pub fn outbound_tag(id: &str) -> String {
     format!("out-{}", id)
 }
-pub fn group_tag(id: &str) -> String {
-    format!("grp-{}", id)
+/// Internal sing-box tag for one entity's attachment selector/urltest.
+/// `owner` is `user-<id>` / `inbound-<id>` / `default` (model::Routing).
+pub fn routing_tag(owner: &str) -> String {
+    format!("route-{}", util::slug(owner))
 }
 pub fn variant_tag(inbound_id: &str, outbound_id: &str) -> String {
     format!("in-{}-v-{}", inbound_id, util::slug(outbound_id))
@@ -82,7 +95,7 @@ pub struct WsFront {
 
 /// Plan WS fronts from state. A variant exists only when its random
 /// path is stored (sync ran) and at least one active user's effective
-/// group contains the outbound. Loopback ports are deterministic
+/// attachment contains the outbound. Loopback ports are deterministic
 /// (19400+, skipping reserved/inbound/helper ports).
 pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
     let mut reserved: Vec<u16> = state.inbounds.iter().map(|i| i.port).collect();
@@ -106,11 +119,9 @@ pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
         // Union of attached outbounds across active users, stable order.
         let mut member_ids: Vec<String> = Vec::new();
         for user in state.users.iter().filter(|u| u.active()) {
-            if let Some(group) = state.effective_group(user, inbound) {
-                for o in state.group_members(group) {
-                    if !member_ids.contains(&o.id) {
-                        member_ids.push(o.id.clone());
-                    }
+            for o in state.effective_routing(user, inbound).members {
+                if !member_ids.contains(&o.id) {
+                    member_ids.push(o.id.clone());
                 }
             }
         }
@@ -123,9 +134,10 @@ pub fn ws_front_plan(state: &State) -> Vec<WsFront> {
                 .filter(|u| u.active())
                 .filter(|u| {
                     state
-                        .effective_group(u, inbound)
-                        .map(|g| state.group_members(g).iter().any(|o| &o.id == oid))
-                        .unwrap_or(false)
+                        .effective_routing(u, inbound)
+                        .members
+                        .iter()
+                        .any(|o| &o.id == oid)
                 })
                 .map(|u| u.name.clone())
                 .collect();
@@ -179,17 +191,23 @@ pub fn wsfront_config(state: &State) -> Option<J> {
     for front in &fronts {
         let inbound = state.find_inbound(&front.inbound_id)?;
         let base_path = if inbound.path.is_empty() { "/".to_string() } else { inbound.path.clone() };
-        let mut fallbacks: Vec<J> = vec![obj(vec![
-            ("path", s(&base_path)),
-            ("dest", n(front.base_loopback_port as i64)),
-            ("xver", n(0)),
-        ])];
+        // Xray fallback path matching is exact, query included: a WS
+        // client with early data enabled requests `<path>?ed=2048`
+        // (common through Cloudflare) and would match no fallback.
+        // Cover the bare path plus the usual early-data sizes.
+        let mut fallbacks: Vec<J> = Vec::new();
+        let mut add_fallback = |path: &str, dest: u16, fallbacks: &mut Vec<J>| {
+            for suffix in ["", "?ed=256", "?ed=512", "?ed=1024", "?ed=2048", "?ed=4096", "?ed=8192"] {
+                fallbacks.push(obj(vec![
+                    ("path", s(&format!("{}{}", path, suffix))),
+                    ("dest", n(dest as i64)),
+                    ("xver", n(0)),
+                ]));
+            }
+        };
+        add_fallback(&base_path, front.base_loopback_port, &mut fallbacks);
         for v in &front.variants {
-            fallbacks.push(obj(vec![
-                ("path", s(&v.path)),
-                ("dest", n(v.loopback_port as i64)),
-                ("xver", n(0)),
-            ]));
+            add_fallback(&v.path, v.loopback_port, &mut fallbacks);
         }
         let protocol = if inbound.protocol == "vmess-ws" { "vmess" } else { "vless" };
         // Dummy client: valid paths fall back before auth; anything
@@ -578,26 +596,27 @@ pub fn config_warnings(state: &State) -> Vec<String> {
             _ => {}
         }
     }
-    for g in &state.groups {
-        let enabled_members = g
-            .members
-            .iter()
-            .filter(|m| state.find_outbound(m).map(|o| o.enabled).unwrap_or(false))
-            .count();
-        if enabled_members == 0 {
+    let mut check_attached = |what: &str, name: &str, attached: &[String]| {
+        if !attached.is_empty() && state.attached_outbounds(attached).is_empty() {
             warnings.push(format!(
-                "group '{}' has no enabled members; it will block traffic (fail-closed)",
-                g.name
+                "{} '{}' has no enabled attached outbounds; it will block traffic (fail-closed)",
+                what, name
             ));
         }
+    };
+    for u in &state.users {
+        check_attached("user", &u.name, &u.outbounds);
+    }
+    for i in &state.inbounds {
+        check_attached("inbound", &i.name, &i.outbounds);
     }
     warnings
 }
 
 // ---- config generation ----
 
-/// Inbound user entries: one per active user, own UUID. Group with
-/// no enabled members => no entry (fail-closed).
+/// Inbound user entries: one per active user, own UUID. Attachment
+/// with no enabled members => no entry (fail-closed).
 fn users_json(state: &State, inbound: &Inbound) -> Vec<J> {
     users_json_filtered(state, inbound, None)
 }
@@ -611,10 +630,8 @@ fn users_json_filtered(state: &State, inbound: &Inbound, allowed: Option<&[Strin
         .filter(|u| u.active())
         .filter(|u| allowed.map(|a| a.contains(&u.name)).unwrap_or(true))
     {
-        if let Some(group) = state.effective_group(u, inbound) {
-            if state.group_members(group).is_empty() {
-                continue;
-            }
+        if state.effective_routing(u, inbound).members.is_empty() {
+            continue;
         }
         let (name, cred) = (u.name.clone(), u.uuid.clone());
         out.push(match inbound.protocol.as_str() {
@@ -715,12 +732,7 @@ fn inbound_json(state: &State, inbound: &Inbound) -> J {
         }
         "vless-ws" | "vmess-ws" => {
             let path = if inbound.path.is_empty() { "/" } else { &inbound.path };
-            let mut transport: Vec<(&str, J)> =
-                vec![("type", s("ws")), ("path", s(path))];
-            if !inbound.host.is_empty() {
-                transport.push(("headers", obj(vec![("Host", s(&inbound.host))])));
-            }
-            pairs.push(("transport", obj(transport)));
+            pairs.push(("transport", ws_transport_json(path)));
             pairs.push(("tls", tls_inbound_json(state, inbound)));
         }
         "vless-grpc" => {
@@ -762,6 +774,19 @@ fn inbound_json(state: &State, inbound: &Inbound) -> J {
     obj(pairs)
 }
 
+/// Server WS transport. No Host header is declared: direct clients
+/// send the inbound host, cloudflared forwards the tunnel hostname
+/// as Host — neither may gate the handshake (path + UUID do).
+/// Early data is accepted so `?ed=<n>` clients work on both hops.
+fn ws_transport_json(path: &str) -> J {
+    obj(vec![
+        ("type", s("ws")),
+        ("path", s(path)),
+        ("max_early_data", n(8192)),
+        ("early_data_header_name", s("Sec-WebSocket-Protocol")),
+    ])
+}
+
 /// Plain-HTTP loopback WS inbound behind the Xray front (base or
 /// variant). TLS is terminated by the front with the inbound's cert.
 fn ws_loopback_json(
@@ -773,17 +798,13 @@ fn ws_loopback_json(
     allowed: Option<&[String]>,
 ) -> J {
     let typ = if inbound.protocol == "vmess-ws" { "vmess" } else { "vless" };
-    let mut transport: Vec<(&str, J)> = vec![("type", s("ws")), ("path", s(path))];
-    if !inbound.host.is_empty() {
-        transport.push(("headers", obj(vec![("Host", s(&inbound.host))])));
-    }
     obj(vec![
         ("type", s(typ)),
         ("tag", s(tag)),
         ("listen", s("127.0.0.1")),
         ("listen_port", n(port as i64)),
         ("users", arr(users_json_filtered(state, inbound, allowed))),
-        ("transport", obj(transport)),
+        ("transport", ws_transport_json(path)),
     ])
 }
 
@@ -1028,19 +1049,15 @@ fn outbound_json(state: &State, outbound: &Outbound) -> (Vec<J>, Vec<J>) {
     }
 }
 
-fn group_json(state: &State, group: &crate::model::Group) -> J {
-    let tag = group_tag(&group.id);
-    let member_tags: Vec<String> = group
-        .members
-        .iter()
-        .filter_map(|m| state.find_outbound(m))
-        .filter(|o| o.enabled)
-        .map(|o| outbound_tag(&o.id))
-        .collect();
+/// Selector/urltest outbound for one entity's attachment.
+/// Empty enabled members => block under the same tag (fail-closed).
+fn routing_json(owner: &str, members: &[&Outbound], selected: &str, mode: &str) -> J {
+    let tag = routing_tag(owner);
+    let member_tags: Vec<String> = members.iter().map(|o| outbound_tag(&o.id)).collect();
     if member_tags.is_empty() {
         return block_outbound(&tag);
     }
-    match group.strategy.as_str() {
+    match mode {
         "urltest" => obj(vec![
             ("type", s("urltest")),
             ("tag", s(&tag)),
@@ -1063,11 +1080,10 @@ fn group_json(state: &State, group: &crate::model::Group) -> J {
         ]),
         _ => {
             // selector
-            let default_tag = state
-                .find_outbound(&group.selected)
-                .filter(|o| o.enabled)
+            let default_tag = members
+                .iter()
+                .find(|o| o.id == selected)
                 .map(|o| outbound_tag(&o.id))
-                .filter(|t| member_tags.contains(t))
                 .unwrap_or_else(|| member_tags[0].clone());
             obj(vec![
                 ("type", s("selector")),
@@ -1124,26 +1140,45 @@ pub fn generate(state: &State) -> J {
         outbounds.append(&mut obs);
         endpoints.append(&mut eps);
     }
-    for g in &state.groups {
-        outbounds.push(group_json(state, g));
+    // One selector/urltest per attachment owner: every user and
+    // inbound with attached outbounds, plus the implicit default.
+    for u in &state.users {
+        if !u.outbounds.is_empty() {
+            outbounds.push(routing_json(
+                &format!("user-{}", u.id),
+                &state.attached_outbounds(&u.outbounds),
+                &u.selected_outbound,
+                &u.routing_mode,
+            ));
+        }
     }
-    if state.groups.is_empty() && state.find_outbound("direct").is_none() {
-        outbounds.push(obj(vec![("type", s("direct")), ("tag", s("direct"))]));
+    for i in &state.inbounds {
+        if !i.outbounds.is_empty() {
+            outbounds.push(routing_json(
+                &format!("inbound-{}", i.id),
+                &state.attached_outbounds(&i.outbounds),
+                &i.selected_outbound,
+                &i.routing_mode,
+            ));
+        }
     }
+    outbounds.push(routing_json(
+        "default",
+        &state.attached_outbounds(&["direct".to_string()]),
+        "direct",
+        "selector",
+    ));
 
-    // Route rules: auth_user -> effective group (or default/direct).
+    // Route rules: auth_user -> effective attachment tag.
     let mut rules: Vec<J> = vec![obj(vec![("action", s("sniff"))])];
     for inbound in state.inbounds.iter().filter(|i| i.enabled && !i.is_mtproto()) {
         let mut by_tag: Vec<(String, Vec<String>)> = Vec::new();
         for user in state.users.iter().filter(|u| u.active()) {
-            let tag = match state.effective_group(user, inbound) {
-                Some(group) => {
-                    if state.group_members(group).is_empty() { continue; }
-                    group_tag(&group.id)
-                }
-                None => state.default_group().map(|g| group_tag(&g.id))
-                    .unwrap_or_else(|| "direct".to_string()),
-            };
+            let routing = state.effective_routing(user, inbound);
+            if routing.members.is_empty() {
+                continue;
+            }
+            let tag = routing_tag(&routing.owner);
             if let Some(e) = by_tag.iter_mut().find(|(t, _)| *t == tag) {
                 e.1.push(user.name.clone());
             } else {
@@ -1293,7 +1328,7 @@ pub fn sync(state: &State) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Group, Outbound, Profile, User};
+    use crate::model::{Outbound, Profile, User};
 
     const WG: &str = "[Interface]\nPrivateKey = YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 172.16.0.2/32\nDNS = 1.1.1.1\nMTU = 1280\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = engage.cloudflareclient.com:2408\nPersistentKeepalive = 25\n";
 
@@ -1333,20 +1368,16 @@ mod tests {
             kind: "psiphon".to_string(),
             ..Outbound::default()
         });
-        st.groups.push(Group {
-            id: "fast".to_string(),
-            name: "Fast".to_string(),
-            strategy: "urltest".to_string(),
-            members: vec!["proton".to_string(), "psiphon".to_string()],
-            selected: String::new(),
-        });
-        st.groups[0].members = vec!["direct".to_string(), "proton".to_string()];
-        st.groups[0].selected = "proton".to_string();
+        // User attachment wins; inbound attachment is urltest.
+        st.users[0].outbounds = vec!["direct".to_string(), "proton".to_string()];
+        st.users[0].selected_outbound = "proton".to_string();
+        st.inbounds[0].outbounds = vec!["proton".to_string(), "psiphon".to_string()];
+        st.inbounds[0].routing_mode = "urltest".to_string();
         st
     }
 
     #[test]
-    fn generate_multi_outbound_group_interrupt_false() {
+    fn generate_multi_outbound_attachment_interrupt_false() {
         let st = sample();
         let cfg = generate(&st);
         let text = cfg.stringify();
@@ -1368,10 +1399,17 @@ mod tests {
 
         let fast = outbounds
             .iter()
-            .find(|o| o.get_str("tag") == "grp-fast")
-            .expect("fast group");
+            .find(|o| o.get_str("tag") == "route-inbound-reality")
+            .expect("inbound urltest attachment");
         assert_eq!(fast.get_str("type"), "urltest");
         assert!(!fast.get_bool("interrupt_exist_connections"));
+        let user_sel = outbounds
+            .iter()
+            .find(|o| o.get_str("tag") == "route-user-u1")
+            .expect("user selector attachment");
+        assert_eq!(user_sel.get_str("type"), "selector");
+        assert_eq!(user_sel.get_str("default"), "out-proton");
+        assert!(!text.contains("grp-"), "{}", text);
 
         let psiphon = outbounds
             .iter()
@@ -1387,8 +1425,8 @@ mod tests {
     }
 
     #[test]
-    fn user_own_uuid_routes_to_group() {
-        let st = sample(); // default group members: direct + proton
+    fn user_own_uuid_routes_to_attachment() {
+        let st = sample(); // user attached: direct + proton, selected proton
         let cfg = generate(&st);
         let users = cfg.get_arr("inbounds")[0].get_arr("users");
         assert_eq!(users.len(), 1);
@@ -1397,9 +1435,9 @@ mod tests {
         assert!(!name.contains('#'));
         let rules = cfg.get("route").unwrap().get_arr("rules");
         let rule = rules.iter().find(|r| r.get_arr("auth_user").iter().any(|a| a.as_str() == name)).unwrap();
-        assert!(rule.get_str("outbound").starts_with("grp-"), "{}", rule.stringify());
+        assert_eq!(rule.get_str("outbound"), "route-user-u1");
         assert_eq!(cfg.get("route").unwrap().get_str("final"), "block");
-        // Empty group: no auth entry (fail-closed).
+        // No enabled attached outbound: no auth entry (fail-closed).
         let mut st2 = sample();
         for o in st2.outbounds.iter_mut() { o.enabled = false; }
         let cfg2 = generate(&st2);
@@ -1407,15 +1445,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_group_blocks_and_helper_ports() {
+    fn empty_attachment_blocks_and_helper_ports() {
         let mut st = sample();
-        st.groups.push(Group {
-            id: "empty".to_string(),
-            name: "Empty".to_string(),
-            strategy: "selector".to_string(),
-            members: vec![],
-            selected: String::new(),
+        // User attached only to a disabled outbound: fail-closed block.
+        st.outbounds.push(Outbound {
+            id: "off".to_string(),
+            name: "Off".to_string(),
+            kind: "socks".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            enabled: false,
+            ..Outbound::default()
         });
+        st.users[0].outbounds = vec!["off".to_string()];
+        st.users[0].selected_outbound = "off".to_string();
         st.outbounds.push(Outbound {
             id: "awg1".to_string(),
             name: "AWG".to_string(),
@@ -1426,14 +1469,14 @@ mod tests {
         let empty = cfg
             .get_arr("outbounds")
             .iter()
-            .find(|o| o.get_str("tag") == "grp-empty")
+            .find(|o| o.get_str("tag") == "route-user-u1")
             .unwrap()
             .clone();
         assert_eq!(empty.get_str("type"), "block");
         let awg = st.find_outbound("awg1").unwrap().clone();
-        // awg1 is outbounds[3] (direct, proton, psiphon, awg1): 19100+3.
-        assert_eq!(helper_socks_port(&st, &awg), Some(19103));
-        assert!(config_warnings(&st).iter().any(|w| w.contains("Empty")));
+        // awg1 is outbounds[4] (direct, proton, psiphon, off, awg1).
+        assert_eq!(helper_socks_port(&st, &awg), Some(19104));
+        assert!(config_warnings(&st).iter().any(|w| w.contains("no enabled attached")));
     }
 
     #[test]
@@ -1492,8 +1535,8 @@ mod tests {
             id: "socks1".into(), name: "Socks".into(), kind: "socks".into(),
             host: "127.0.0.1".into(), port: 1080, ..Outbound::default()
         });
-        st.groups[0].members = vec!["direct".into(), "socks1".into()];
-        st.groups[0].selected = "direct".into();
+        st.users[0].outbounds = vec!["direct".into(), "socks1".into()];
+        st.users[0].selected_outbound = "direct".into();
         // No stored paths yet: no front, public TLS inbound as before.
         assert!(ws_front_plan(&st).is_empty());
         st.heal_variant_paths();
@@ -1521,14 +1564,29 @@ mod tests {
             r.get_arr("inbound").iter().any(|i| i.as_str() == "in-ws-v-socks1")
         }).unwrap();
         assert_eq!(var_rule.get_str("outbound"), "out-socks1");
-        // Xray front: public port, fallbacks base+variants, alpn http/1.1.
+        // Loopback WS: no Host header gate, early data accepted.
+        for ib in inbounds {
+            let tr = ib.get("transport").unwrap();
+            assert!(tr.get("headers").is_none(), "{}", tr.stringify());
+            assert_eq!(tr.get_i64("max_early_data"), 8192);
+        }
+        // Xray front: public port, fallbacks base+variants (bare +
+        // ?ed= early-data forms), alpn http/1.1 only.
         let front = wsfront_config(&st).unwrap();
         let fb = front.get_arr("inbounds")[0].get("settings").unwrap().get_arr("fallbacks");
-        assert_eq!(fb.len(), 3);
+        assert_eq!(fb.len(), 3 * 7);
         assert!(fb.iter().any(|f| f.get_str("path") == p_socks));
+        assert!(fb.iter().any(|f| f.get_str("path") == format!("{}?ed=2048", p_socks)));
+        assert!(fb.iter().any(|f| f.get_str("path") == "/ws?ed=2048"));
+        let alpn = front.get_arr("inbounds")[0]
+            .get("streamSettings").unwrap()
+            .get("tlsSettings").unwrap()
+            .get_arr("alpn");
+        assert_eq!(alpn.len(), 1);
+        assert_eq!(alpn[0].as_str(), "http/1.1");
         assert_eq!(front.get_arr("inbounds")[0].get_i64("port"), 25571);
-        // Remove member -> path pruned -> regenerated on re-add.
-        st.groups[0].members = vec!["direct".into()];
+        // Detach -> path pruned -> regenerated on re-attach.
+        st.users[0].outbounds = vec!["direct".into()];
         st.heal_variant_paths();
         assert!(st.inbounds[0].variant_path("socks1").is_none());
     }

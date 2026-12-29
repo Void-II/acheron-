@@ -1,4 +1,4 @@
-# Acheron API reference (v0.2.3)
+# Acheron API reference (v0.2.4)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -24,7 +24,7 @@ panels should use `acheron api …` or HTTP.
 
 ## Conventions
 
-- Ids: every user/inbound/outbound/group/DNS tunnel has `id` (slug) and
+- Ids: every user/inbound/outbound/DNS tunnel has `id` (slug) and
   `name`. Lookups accept id **or** name.
 - Payloads: flags (`--name alice --port 25338`) or `--json '{...}'` /
   `--stdin` with a partial JSON object. Edit commands merge the payload into
@@ -33,8 +33,10 @@ panels should use `acheron api …` or HTTP.
   `profile_names`, `cert_fingerprint`, `cert_pinned`, …). Pass `--secrets`
   (CLI) / `"secrets":true` (HTTP) only when the panel truly needs raw values.
 - After every mutation the server validates state (port conflicts incl.
-  engine port, duplicate names per collection, group members exist, strategy
-  valid), saves `state.json`, regenerates `etc/sing-box.json`, runs
+  engine port, duplicate names per collection, attached outbounds exist,
+  routing_mode valid), saves `state.json`, regenerates `etc/sing-box.json`,
+  restarts a running sing-box when its config changed (report field
+  `singbox.action`: `restarted|unchanged|stopped|kept-last-working`), runs
   `sing-box check` when the binary is present, and includes a sync report:
   `"sync":{"ok":true,"config_verified":true,"error":""}`.
   `config_verified:false` means the binary was missing/unrunnable — it is
@@ -64,8 +66,9 @@ panels should use `acheron api …` or HTTP.
 
 Fields: `name`, `uuid` (generated if omitted), `enabled`, `expiry_unix`
 (0 = never), `traffic_limit_bytes` (0 = unlimited), `used_bytes`,
-`sub_enabled`, `sub_token` (generated), `outbound_group` (group id/name,
-`""` = inherit from inbound).
+`sub_enabled`, `sub_token` (generated), and the attachment fields
+`outbounds` / `selected_outbound` / `routing_mode` (see Routing below;
+empty `outbounds` = inherit from inbound).
 
 ```sh
 acheron api users add --json '{"name":"alice","traffic_limit_bytes":10737418240}'
@@ -77,7 +80,8 @@ acheron api users edit alice --json '{"enabled":false}'
 `inbounds list|create|edit <id>|remove <id>|enable <id>|disable <id>`
 
 Fields: `name`, `protocol`, `port`, `enabled`, `sni`, `path`,
-`service_name`, `host`, `outbound_group`, `extra` (protocol-specific JSON).
+`service_name`, `host`, `outbounds`, `selected_outbound`, `routing_mode`,
+`extra` (protocol-specific JSON).
 
 Protocols: `vless-reality`, `vless-ws`, `vless-grpc`, `vmess-ws`,
 `vmess-tcp`, `trojan`, `shadowsocks`, `anytls`, `hysteria2`, `tuic`.
@@ -136,8 +140,10 @@ Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
 - `openvpn`: see limitations — needs TUN/root in practice.
 - `psiphon`: `region` → `EgressRegion`;
   `extra.propagation_channel_id` / `extra.sponsor_id` passed through.
-- `activate <id>`: makes the outbound the default (sets the default group's
-  `selected`).
+- `activate <id>`: enables the outbound and attaches+selects it on every
+  inbound (preserving each inbound's other attachments and routing_mode);
+  users with their own attachment are untouched. Returns
+  `{activated, inbounds:[ids], users:[ids]}`.
 - `sleep`/`wake`: stop/start the helper process (no-op note for non-helper
   kinds). Tor idle-sleeps after 30 min, psiphon after 10 min (check runs in
   `serve`/periodic calls; `last_used` is touched on start and test).
@@ -150,27 +156,59 @@ Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
 - `export`/`import`: outbound JSON (secrets only with `--secrets` on export;
   import accepts one object or an array, appends with fresh ids on clash).
 
-### Groups
+### Routing (direct attachment, no groups)
 
-`groups list|create|edit <id>|remove <id>`
+There is no group concept in state/API/CLI/sub since 0.2.4
+(`groups …` returns a named `unknown_command` error). Each user and
+inbound directly carries:
 
-Fields: `name`, `strategy` (`urltest|selector|fallback`), `members`
-(outbound ids), `selected` (selector choice).
-Routing: user group → inbound group → default group/direct. The sub
-contains one config per enabled inbound, always with the user's own
-UUID; sing-box routes `auth_user` to the effective group (selector
-`selected`, or urltest/fallback across members), `route.final` is
-`block`, and a group with no enabled members yields no config
-(fail-closed). Attaching
-outbounds directly on a user payload (`outbounds: [ids]`) persists
-them as a dedicated `user-<id>` group; group edit also accepts
-`add_members` / `remove_members` deltas. Inbound/DNS ports must not
-collide with another inbound (any protocol), the panel API port
-(`engine_port`/`ACH_PORT`/`etc/install.env`) or the SSH port
-(`ssh_port`/`ACH_SSH_PORT`/`SSH_CONNECTION`) — create/edit/enable and
-sync reject collisions by name before anything starts.
-sing-box has no true fallback; `fallback` is implemented as urltest with a
-short interval (documented behaviour, not silent).
+```json
+{"outbounds": ["direct", "socks1"],
+ "selected_outbound": "socks1",
+ "routing_mode": "selector"}
+```
+
+- `outbounds`: attached outbound ids (names accepted on input, stored
+  as ids). `[]` clears: a user then inherits the inbound's attachment;
+  an inbound with `[]` routes to `direct`.
+- `selected_outbound`: selector default; must be attached (an
+  unattached value resets to the first attached; setting it with no
+  attachment attaches just that outbound).
+- `routing_mode`: `selector` | `urltest` | `fallback` (fallback =
+  fast urltest, sing-box has no true fallback).
+- Deltas: `add_outbounds` / `remove_outbounds`. Input aliases from
+  older panels (`outbound_ids`, `attached_outbounds`, `members`,
+  `selected`, `strategy`, `add_members`, `remove_members`) are still
+  accepted; responses only ever carry the canonical fields.
+- Effective routing: user attachment → inbound attachment → direct.
+  The sub contains one base config per enabled inbound, always with
+  the user's own UUID, plus (WS only) one random-path config per
+  attached outbound and a CF twin per WS config. sing-box routes
+  `auth_user` to the effective attachment; `route.final` is `block`,
+  and an attachment with no enabled outbound yields no config
+  (fail-closed).
+- Migration: a pre-0.2.4 `state.json` (`groups[]` +
+  `user.outbound_group` / `inbound.outbound_group`, e.g. a
+  panel-created `panel-user-x` group) is migrated on first load and
+  written back: each referencing user/inbound gets the group's
+  members/selected/strategy as
+  `outbounds`/`selected_outbound`/`routing_mode`; the old default
+  group is copied onto inbounds without their own attachment.
+  Unreferenced non-default groups are dropped. UUIDs never change.
+- Inbound/DNS ports must not collide with another inbound (any
+  protocol), the panel API port (`engine_port`/`ACH_PORT`/
+  `etc/install.env`) or the SSH port
+  (`ssh_port`/`ACH_SSH_PORT`/`SSH_CONNECTION`) — create/edit/enable
+  and sync reject collisions by name before anything starts.
+- Cloudflare tunnel origin (dashboard, named tunnels): service
+  `https://localhost:<ws-port>`, No TLS Verify ON, **HTTP2 Origin
+  OFF** (the Xray wsfront speaks ALPN `http/1.1`; an h2-only origin
+  handshake is rejected), HTTP Host Header and Origin Server Name
+  empty. `cloudflared status` reports `origin_service`,
+  `origin_no_tls_verify`, `origin_http2` as the required values.
+  CF links are exactly
+  `type=ws&security=tls&host=<tunnel>&path=%2F<random>&sni=<tunnel>&fp=chrome&encryption=none`
+  (no `pcs`, no allowInsecure).
 
 ### Subscriptions
 

@@ -18,7 +18,7 @@ use crate::dns;
 use crate::helpers;
 use crate::http;
 use crate::json::{arr, b, n, obj, s, J};
-use crate::model::{DnsTunnel, Group, Inbound, Outbound, Profile, State, User};
+use crate::model::{DnsTunnel, Inbound, Outbound, Profile, State, User};
 use crate::services;
 use crate::singbox;
 use crate::state;
@@ -154,10 +154,6 @@ fn outbound_idx(st: &State, key: &str) -> Result<usize, ApiErr> {
     find_idx(&st.outbounds, key, |o| &o.id, |o| &o.name)
         .ok_or_else(|| ApiErr::not_found("outbound", key))
 }
-fn group_idx(st: &State, key: &str) -> Result<usize, ApiErr> {
-    find_idx(&st.groups, key, |g| &g.id, |g| &g.name)
-        .ok_or_else(|| ApiErr::not_found("group", key))
-}
 fn dns_idx(st: &State, key: &str) -> Result<usize, ApiErr> {
     find_idx(&st.dns_tunnels, key, |d| &d.id, |d| &d.name)
         .ok_or_else(|| ApiErr::not_found("dns tunnel", key))
@@ -171,14 +167,6 @@ fn unique_id(existing: &[String], wanted: &str, name: &str) -> String {
     }
     format!("{}-{}", base, util::rand_hex(4))
 }
-/// Resolve a group reference (id or name) to the stored group id; "" stays "".
-fn resolve_group(groups: &[Group], v: &str) -> String {
-    if v.is_empty() { return String::new(); }
-    match find_idx(groups, v, |g| &g.id, |g| &g.name) {
-        Some(i) => groups[i].id.clone(),
-        None => v.to_string(), // validate() will reject unknown groups if it checks
-    }
-}
 fn resolve_outbound(outbounds: &[Outbound], v: &str) -> String {
     if v.is_empty() { return String::new(); }
     match find_idx(outbounds, v, |o| &o.id, |o| &o.name) {
@@ -191,6 +179,11 @@ fn resolve_outbound(outbounds: &[Outbound], v: &str) -> String {
 
 fn finish(st: &State, mut result: J) -> R {
     st.validate().map_err(|e| ApiErr::new("validation", e))?;
+    // Capture the config the running sing-box was started with, so a
+    // changed config restarts it below instead of leaving a stale
+    // core serving the old users/attachments (variants then 404
+    // behind a healthy-looking front).
+    let before = std::fs::read_to_string(singbox::config_path()).unwrap_or_default();
     state::save(st)?;
     let report = singbox::sync(st);
     set(&mut result, "sync", report);
@@ -201,7 +194,18 @@ fn finish(st: &State, mut result: J) -> R {
     // Enabled cloudflared: upgrade an older-than-pin managed binary
     // (and restart the tunnel on it) as part of every sync.
     set(&mut result, "cloudflared", services::sync_cloudflared(&healed));
-    set(&mut result, "wsfront", services::sync_wsfront(&healed));
+    let wsfront = services::sync_wsfront(&healed);
+    let front_failed = singbox::wsfront_needed(&healed) && !wsfront.get_bool("running");
+    set(&mut result, "wsfront", wsfront);
+    // Restart a running sing-box when its config changed — unless the
+    // front failed to come up, in which case the running core still
+    // owns the public WS port with the last working config and must
+    // not be restarted into loopback-only inbounds.
+    set(
+        &mut result,
+        "singbox",
+        services::reconcile_singbox(&healed, &before, front_failed),
+    );
     Ok(result)
 }
 fn save_only(st: &State) -> Result<(), ApiErr> {
@@ -218,7 +222,10 @@ fn user_full(u: &User) -> J {
         ("enabled", b(u.enabled)), ("expiry_unix", n(u.expiry_unix)),
         ("traffic_limit_bytes", n(u.traffic_limit_bytes)),
         ("used_bytes", n(u.used_bytes)), ("sub_enabled", b(u.sub_enabled)),
-        ("sub_token", s(&u.sub_token)), ("outbound_group", s(&u.outbound_group)),
+        ("sub_token", s(&u.sub_token)),
+        ("outbounds", arr(u.outbounds.iter().map(|o| s(o)).collect())),
+        ("selected_outbound", s(&u.selected_outbound)),
+        ("routing_mode", s(&u.routing_mode)),
         ("created", n(u.created)),
     ])
 }
@@ -235,7 +242,9 @@ fn inbound_full(st: &State, i: &Inbound) -> J {
         ("port", n(i.port as i64)), ("enabled", b(i.enabled)),
         ("sni", s(&i.sni)), ("path", s(&i.path)),
         ("service_name", s(&i.service_name)), ("host", s(&i.host)),
-        ("outbound_group", s(&i.outbound_group)),
+        ("outbounds", arr(i.outbounds.iter().map(|o| s(o)).collect())),
+        ("selected_outbound", s(&i.selected_outbound)),
+        ("routing_mode", s(&i.routing_mode)),
         ("cert_fingerprint", s(&i.cert_fingerprint)),
         ("cert_pem", s(&i.cert_pem)), ("cert_key_pem", s(&i.cert_key_pem)),
         ("tg_link", s(&i.tg_link(&tg_host))),
@@ -265,13 +274,6 @@ fn outbound_full(o: &Outbound) -> J {
         ("extra", o.extra.clone()),
     ])
 }
-fn group_full(g: &Group) -> J {
-    obj(vec![
-        ("id", s(&g.id)), ("name", s(&g.name)), ("strategy", s(&g.strategy)),
-        ("members", arr(g.members.iter().map(|m| s(m)).collect())),
-        ("selected", s(&g.selected)),
-    ])
-}
 fn dns_full(d: &DnsTunnel) -> J {
     obj(vec![
         ("id", s(&d.id)), ("name", s(&d.name)), ("kind", s(&d.kind)),
@@ -294,7 +296,71 @@ fn settings_json(st: &State) -> J {
 
 // ---------- partial-apply (edit / create share this) ----------
 
-fn apply_user(groups: &[Group], u: &mut User, p: &J) {
+/// Apply direct outbound attachment fields from a user/inbound
+/// payload. Canonical panel fields:
+///   "outbounds": [outbound id-or-name, ...]   (attached list;
+///       [] clears the attachment = inherit / direct)
+///   "selected_outbound": id-or-name          (selector default)
+///   "routing_mode": "selector"|"urltest"|"fallback"
+/// Input aliases kept for older panel builds: outbound_ids /
+/// attached_outbounds / members, selected / default_outbound,
+/// strategy, add_outbounds / remove_outbounds (add_members /
+/// remove_members). Unknown outbounds stay unresolved here and are
+/// rejected by name in validate(). A selected_outbound with no
+/// attachment attaches just that outbound. After any change an
+/// unattached selected resets to the first attached (or "").
+fn apply_attachment(
+    outbounds: &[Outbound],
+    attached: &mut Vec<String>,
+    selected: &mut String,
+    mode: &mut String,
+    p: &J,
+) {
+    let list = ["outbounds", "outbound_ids", "attached_outbounds", "members"]
+        .iter()
+        .find_map(|k| str_list(p, k));
+    if let Some(list) = list {
+        let mut out: Vec<String> = Vec::new();
+        for v in &list {
+            let id = resolve_outbound(outbounds, v);
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        *attached = out;
+    }
+    if let Some(m) = ["add_outbounds", "add_members"]
+        .iter()
+        .find_map(|k| str_list(p, k))
+    {
+        for v in m.iter().map(|v| resolve_outbound(outbounds, v)) {
+            if !attached.contains(&v) {
+                attached.push(v);
+            }
+        }
+    }
+    if let Some(m) = ["remove_outbounds", "remove_members"]
+        .iter()
+        .find_map(|k| str_list(p, k))
+    {
+        let drop: Vec<String> = m.iter().map(|v| resolve_outbound(outbounds, v)).collect();
+        attached.retain(|x| !drop.contains(x));
+    }
+    if let Some(v) = pstr_any(p, &["selected_outbound", "selected", "default_outbound"]) {
+        *selected = resolve_outbound(outbounds, &v);
+        if attached.is_empty() && !selected.is_empty() {
+            attached.push(selected.clone());
+        }
+    }
+    if let Some(v) = pstr_any(p, &["routing_mode", "strategy"]) {
+        *mode = v;
+    }
+    if !attached.contains(selected) {
+        *selected = attached.first().cloned().unwrap_or_default();
+    }
+}
+
+fn apply_user(outbounds: &[Outbound], u: &mut User, p: &J) {
     if let Some(v) = pstr_any(p, &["name"]) { u.name = v; }
     if let Some(v) = pstr_any(p, &["uuid"]) { u.uuid = v; }
     if let Some(v) = pbool_any(p, &["enabled", "enable"]) { u.enabled = v; }
@@ -312,11 +378,9 @@ fn apply_user(groups: &[Group], u: &mut User, p: &J) {
     if let Some(v) = pi64_any(p, &["used_bytes"]) { u.used_bytes = v; }
     if let Some(v) = pbool_any(p, &["sub_enabled"]) { u.sub_enabled = v; }
     if let Some(v) = pstr_any(p, &["sub_token"]) { u.sub_token = v; }
-    if let Some(v) = pstr_any(p, &["outbound_group", "group"]) {
-        u.outbound_group = resolve_group(groups, &v);
-    }
+    apply_attachment(outbounds, &mut u.outbounds, &mut u.selected_outbound, &mut u.routing_mode, p);
 }
-fn apply_inbound(groups: &[Group], i: &mut Inbound, p: &J) {
+fn apply_inbound(outbounds: &[Outbound], i: &mut Inbound, p: &J) {
     if let Some(v) = pstr_any(p, &["name"]) { i.name = v; }
     if let Some(v) = pstr_any(p, &["protocol"]) { i.protocol = v; }
     if let Some(v) = pi64_any(p, &["port"]) { i.port = v as _; }
@@ -326,9 +390,7 @@ fn apply_inbound(groups: &[Group], i: &mut Inbound, p: &J) {
     if let Some(v) = pstr_any(p, &["path"]) { i.path = v; }
     if let Some(v) = pstr_any(p, &["service_name"]) { i.service_name = v; }
     if let Some(v) = pstr_any(p, &["host"]) { i.host = v; }
-    if let Some(v) = pstr_any(p, &["outbound_group", "group"]) {
-        i.outbound_group = resolve_group(groups, &v);
-    }
+    apply_attachment(outbounds, &mut i.outbounds, &mut i.selected_outbound, &mut i.routing_mode, p);
     if let Some(v) = pstr_any(p, &["cert_pem"]) { i.cert_pem = v; }
     if let Some(v) = pstr_any(p, &["cert_key_pem"]) { i.cert_key_pem = v; }
     if let Some(v) = pstr_any(p, &["cert_fingerprint"]) { i.cert_fingerprint = v; }
@@ -377,69 +439,6 @@ fn apply_outbound(o: &mut Outbound, p: &J) {
     }
     if let Some(v) = p.get("extra") { o.extra = merge(o.extra.clone(), v.clone()); }
 }
-fn apply_group(outbounds: &[Outbound], g: &mut Group, p: &J) {
-    if let Some(v) = pstr_any(p, &["name"]) { g.name = v; }
-    if let Some(v) = pstr_any(p, &["strategy"]) { g.strategy = v; }
-    if let Some(m) = str_list(p, "members") {
-        g.members = m.iter().map(|v| resolve_outbound(outbounds, v)).collect();
-    }
-    // Append/remove semantics for attach UIs that send deltas.
-    if let Some(m) = str_list(p, "add_members") {
-        for v in m.iter().map(|v| resolve_outbound(outbounds, v)) {
-            if !g.members.contains(&v) { g.members.push(v); }
-        }
-    }
-    if let Some(m) = str_list(p, "remove_members") {
-        let drop: Vec<String> = m.iter().map(|v| resolve_outbound(outbounds, v)).collect();
-        g.members.retain(|x| !drop.contains(x));
-        if drop.contains(&g.selected) {
-            g.selected = g.members.first().cloned().unwrap_or_default();
-        }
-    }
-    if let Some(v) = pstr_any(p, &["selected"]) { g.selected = resolve_outbound(outbounds, &v); }
-}
-
-/// Direct outbound attach on a user payload (`outbounds` /
-/// `outbound_ids` / `attached_outbounds` / `members`): persist as the
-/// members of a dedicated per-user group `user-<id>` and point the
-/// user at it. Never mutates a shared group (that would change every
-/// other user's sub). Unknown outbounds are a named error.
-fn attach_user_outbounds(st: &mut State, user_id: &str, p: &J) -> Result<(), ApiErr> {
-    let list = ["outbounds", "outbound_ids", "attached_outbounds", "members"]
-        .iter()
-        .find_map(|k| str_list(p, k));
-    let Some(list) = list else { return Ok(()) };
-    let mut members: Vec<String> = Vec::new();
-    for v in &list {
-        match find_idx(&st.outbounds, v, |o| &o.id, |o| &o.name) {
-            Some(i) => {
-                let id = st.outbounds[i].id.clone();
-                if !members.contains(&id) { members.push(id); }
-            }
-            None => return Err(ApiErr::not_found("outbound", v)),
-        }
-    }
-    let gid = format!("user-{}", user_id);
-    match find_idx(&st.groups, &gid, |g| &g.id, |g| &g.name) {
-        Some(gi) => {
-            st.groups[gi].members = members.clone();
-            if !members.contains(&st.groups[gi].selected) {
-                st.groups[gi].selected = members.first().cloned().unwrap_or_default();
-            }
-        }
-        None => st.groups.push(Group {
-            id: gid.clone(),
-            name: gid.clone(),
-            strategy: "selector".to_string(),
-            selected: members.first().cloned().unwrap_or_default(),
-            members,
-        }),
-    }
-    if let Some(u) = st.users.iter_mut().find(|u| u.id == user_id) {
-        u.outbound_group = gid;
-    }
-    Ok(())
-}
 fn apply_dns(d: &mut DnsTunnel, p: &J) {
     if let Some(v) = pstr_any(p, &["name"]) { d.name = v; }
     if let Some(v) = pstr_any(p, &["kind", "type"]) { d.kind = v; }
@@ -487,11 +486,22 @@ pub fn dispatch(words: &[String], p: &J) -> R {
                     ("sync", singbox::sync(&st)),
                 ]));
             }
+            let before =
+                std::fs::read_to_string(singbox::config_path()).unwrap_or_default();
+            let report = singbox::sync(&st);
+            let healed = state::load();
+            let wsfront = services::sync_wsfront(&healed);
+            let front_failed =
+                singbox::wsfront_needed(&healed) && !wsfront.get_bool("running");
             let mut r = ok(vec![
-                ("sync", singbox::sync(&st)),
-                ("mtproto", services::sync_mtproto(&state::load())),
-                ("cloudflared", services::sync_cloudflared(&state::load())),
-                ("wsfront", services::sync_wsfront(&state::load())),
+                ("sync", report),
+                ("mtproto", services::sync_mtproto(&healed)),
+                ("cloudflared", services::sync_cloudflared(&healed)),
+                ("wsfront", wsfront),
+                (
+                    "singbox",
+                    services::reconcile_singbox(&healed, &before, front_failed),
+                ),
             ]);
             if p.get_bool("show_config") || p.get_bool("show-config") {
                 set(&mut r, "config", singbox::generate(&st));
@@ -506,7 +516,10 @@ pub fn dispatch(words: &[String], p: &J) -> R {
         ["users", sub] => cmd_users(sub, p, secrets),
         ["inbounds", sub] => cmd_inbounds(sub, p, secrets),
         ["outbounds", sub] => cmd_outbounds(sub, p, secrets),
-        ["groups", sub] => cmd_groups(sub, p, secrets),
+        ["groups", _] => Err(ApiErr::new(
+            "unknown_command",
+            "groups were removed in 0.2.4: attach outbounds directly on the              user/inbound (outbounds: [ids], selected_outbound, routing_mode)",
+        )),
         ["dns", sub] => cmd_dns(sub, p),
         ["sub", sub] => cmd_sub(sub, p),
         ["sub-settings", sub] | ["sub_settings", sub] | ["settings", sub] => {
@@ -567,7 +580,6 @@ fn cmd_status() -> R {
             ("users", n(st.users.len() as i64)),
             ("inbounds", n(st.inbounds.len() as i64)),
             ("outbounds", n(st.outbounds.len() as i64)),
-            ("groups", n(st.groups.len() as i64)),
             ("dns_tunnels", n(st.dns_tunnels.len() as i64)),
         ])),
         ("public_host", s(&st.public_host)),
@@ -602,26 +614,24 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
                 id: unique_id(&ids, &pstr(src, "id"), &name),
                 name, uuid: util::uuid4(), enabled: true, expiry_unix: 0,
                 traffic_limit_bytes: 0, used_bytes: 0, sub_enabled: true,
-                sub_token: util::rand_hex(16), outbound_group: String::new(),
+                sub_token: util::rand_hex(16),
+                outbounds: Vec::new(), selected_outbound: String::new(),
+                routing_mode: "selector".to_string(),
                 created: util::now_unix(),
             };
-            apply_user(&st.groups, &mut u, src);
-            let uid = u.id.clone();
+            apply_user(&st.outbounds, &mut u, src);
             st.users.push(u);
-            attach_user_outbounds(&mut st, &uid, src)?;
             let out = view(&st, st.users.last().unwrap());
             finish(&st, ok(vec![("user", out)]))
         }
         "edit" => {
             let i = user_idx(&st, &req_key(p, "user")?)?;
             let src = unwrap_payload(p, "user").clone();
-            apply_user(&st.groups, &mut st.users[i], &src);
+            apply_user(&st.outbounds, &mut st.users[i], &src);
             if p.get_bool("rotate_token") {
                 st.users[i].sub_token = util::rand_hex(16);
             }
             if p.get_bool("rotate_uuid") { st.users[i].uuid = util::uuid4(); }
-            let uid = st.users[i].id.clone();
-            attach_user_outbounds(&mut st, &uid, &src)?;
             let out = view(&st, &st.users[i]);
             finish(&st, ok(vec![("user", out)]))
         }
@@ -666,11 +676,13 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
                 },
                 path: String::new(),
                 service_name: String::new(), host: st.settings.host.clone(),
-                outbound_group: String::new(), cert_fingerprint: String::new(),
+                outbounds: Vec::new(), selected_outbound: String::new(),
+                routing_mode: "selector".to_string(),
+                cert_fingerprint: String::new(),
                 cert_pem: String::new(), cert_key_pem: String::new(),
                 extra: obj(vec![]),
             };
-            apply_inbound(&st.groups, &mut ib, src);
+            apply_inbound(&st.outbounds, &mut ib, src);
             check_in(&ib.protocol, INBOUND_PROTOCOLS, "protocol")?;
             st.inbounds.push(ib);
             // Reality SNI default/heal + MTProto domain/secret generation.
@@ -688,7 +700,7 @@ fn cmd_inbounds(sub: &str, p: &J, secrets: bool) -> R {
         "edit" | "enable" | "disable" => {
             let i = inbound_idx(&st, &req_key(p, "inbound")?)?;
             let src = unwrap_payload(p, "inbound").clone();
-            apply_inbound(&st.groups, &mut st.inbounds[i], &src);
+            apply_inbound(&st.outbounds, &mut st.inbounds[i], &src);
             if sub == "enable" { st.inbounds[i].enabled = true; }
             if sub == "disable" { st.inbounds[i].enabled = false; }
             check_in(&st.inbounds[i].protocol, INBOUND_PROTOCOLS, "protocol")?;
@@ -764,10 +776,19 @@ fn cmd_outbounds(sub: &str, p: &J, secrets: bool) -> R {
         "remove" | "delete" => {
             let i = outbound_idx(&st, &req_key(p, "outbound")?)?;
             let removed = st.outbounds.remove(i);
-            // Drop dangling group references so validate() can pass.
-            for g in st.groups.iter_mut() {
-                g.members.retain(|m| m != &removed.id);
-                if g.selected == removed.id { g.selected = String::new(); }
+            // Detach everywhere so validate() can pass; selected
+            // resets to the first remaining attached outbound.
+            for u in st.users.iter_mut() {
+                u.outbounds.retain(|m| m != &removed.id);
+                if u.selected_outbound == removed.id {
+                    u.selected_outbound = u.outbounds.first().cloned().unwrap_or_default();
+                }
+            }
+            for ib in st.inbounds.iter_mut() {
+                ib.outbounds.retain(|m| m != &removed.id);
+                if ib.selected_outbound == removed.id {
+                    ib.selected_outbound = ib.outbounds.first().cloned().unwrap_or_default();
+                }
             }
             finish(&st, ok(vec![("removed", s(&removed.id))]))
         }
@@ -779,32 +800,38 @@ fn cmd_outbounds(sub: &str, p: &J, secrets: bool) -> R {
             Ok(r)
         }
         "activate" => {
-            // Definition: make this outbound the selected member of the
-            // default group (id/name "default", else first group, else a
-            // new urltest "default" group). It becomes a member if needed.
+            // Definition (no groups since 0.2.4): enable the outbound
+            // and make it the selected attachment on every inbound
+            // (attaching it where missing, preserving the rest of
+            // each inbound's list and routing_mode). Users with their
+            // own attachment are untouched — their selection wins.
+            // With no inbounds, attach+select on users that have no
+            // attachment of their own.
             let i = outbound_idx(&st, &req_key(p, "outbound")?)?;
             let oid = st.outbounds[i].id.clone();
             st.outbounds[i].enabled = true;
-            let gi = find_idx(&st.groups, "default", |g| &g.id, |g| &g.name)
-                .or(if st.groups.is_empty() { None } else { Some(0) });
-            let gi = match gi {
-                Some(gi) => gi,
-                None => {
-                    st.groups.push(Group {
-                        id: "default".to_string(), name: "default".to_string(),
-                        strategy: "urltest".to_string(),
-                        members: Vec::new(), selected: String::new(),
-                    });
-                    st.groups.len() - 1
+            let mut updated_inbounds: Vec<String> = Vec::new();
+            for ib in st.inbounds.iter_mut() {
+                if !ib.outbounds.contains(&oid) {
+                    ib.outbounds.push(oid.clone());
                 }
-            };
-            if !st.groups[gi].members.contains(&oid) {
-                st.groups[gi].members.push(oid.clone());
+                ib.selected_outbound = oid.clone();
+                updated_inbounds.push(ib.id.clone());
             }
-            st.groups[gi].selected = oid.clone();
-            let gout = state::group_public(&st.groups[gi]);
+            let mut updated_users: Vec<String> = Vec::new();
+            if st.inbounds.is_empty() {
+                for u in st.users.iter_mut() {
+                    if u.outbounds.is_empty() {
+                        u.outbounds.push(oid.clone());
+                        u.selected_outbound = oid.clone();
+                        updated_users.push(u.id.clone());
+                    }
+                }
+            }
             finish(&st, ok(vec![
-                ("activated", s(&oid)), ("group", gout),
+                ("activated", s(&oid)),
+                ("inbounds", arr(updated_inbounds.iter().map(|x| s(x)).collect())),
+                ("users", arr(updated_users.iter().map(|x| s(x)).collect())),
             ]))
         }
         "sleep" | "wake" => {
@@ -833,48 +860,6 @@ fn cmd_outbounds(sub: &str, p: &J, secrets: bool) -> R {
             Ok(ok(vec![("outbound", outbound_full(&st.outbounds[i]))]))
         }
         _ => Err(unknown_sub("outbounds", sub)),
-    }
-}
-
-fn cmd_groups(sub: &str, p: &J, secrets: bool) -> R {
-    let mut st = state::load();
-    let view = |g: &Group| if secrets { group_full(g) } else { state::group_public(g) };
-    match sub {
-        "list" => Ok(ok(vec![("groups",
-            arr(st.groups.iter().map(view).collect()))])),
-        "get" => {
-            let i = group_idx(&st, &req_key(p, "group")?)?;
-            Ok(ok(vec![("group", view(&st.groups[i]))]))
-        }
-        "create" | "add" => {
-            let src = unwrap_payload(p, "group");
-            let name = pstr_any(src, &["name"]).or_else(|| pos(p, 0))
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ApiErr::invalid("group name required"))?;
-            let ids: Vec<String> = st.groups.iter().map(|g| g.id.clone()).collect();
-            let mut g = Group {
-                id: unique_id(&ids, &pstr(src, "id"), &name),
-                name, strategy: "urltest".to_string(),
-                members: Vec::new(), selected: String::new(),
-            };
-            apply_group(&st.outbounds, &mut g, src);
-            let out = view(&g);
-            st.groups.push(g);
-            finish(&st, ok(vec![("group", out)]))
-        }
-        "edit" => {
-            let i = group_idx(&st, &req_key(p, "group")?)?;
-            let src = unwrap_payload(p, "group").clone();
-            apply_group(&st.outbounds, &mut st.groups[i], &src);
-            let out = view(&st.groups[i]);
-            finish(&st, ok(vec![("group", out)]))
-        }
-        "remove" | "delete" => {
-            let i = group_idx(&st, &req_key(p, "group")?)?;
-            let removed = st.groups.remove(i);
-            finish(&st, ok(vec![("removed", s(&removed.id))]))
-        }
-        _ => Err(unknown_sub("groups", sub)),
     }
 }
 
@@ -1103,8 +1088,9 @@ const STRING_FLAGS: &[&str] = &[
     "service_name", "protocol", "kind", "type", "username", "password",
     "flow", "security", "fingerprint", "public_key", "short_id",
     "transport", "ws_host", "region", "wg_config", "ovpn_config",
-    "domain", "format", "remark_template", "public_host", "group",
-    "outbound_group", "selected", "strategy", "service", "user", "key",
+    "domain", "format", "remark_template", "public_host",
+    "selected_outbound", "selected", "default_outbound",
+    "routing_mode", "strategy", "service", "user", "key",
     "mode", "hostname", "cert_pem", "cert_key_pem", "cert_fingerprint",
     "mtproto_secret", "domain",
     "file", "json",
@@ -1220,7 +1206,7 @@ pub fn run(args: Vec<String>) -> i32 {
     let result = parse_cli(&rest).and_then(|(words, payload)| {
         // `acheron users` with no subcommand means list.
         let words = if words.len() == 1 && matches!(words[0].as_str(),
-            "users" | "inbounds" | "outbounds" | "groups" | "dns")
+            "users" | "inbounds" | "outbounds" | "dns")
         {
             vec![words[0].clone(), "list".to_string()]
         } else if words.len() == 1 && words[0] == "cloudflared" {
@@ -1302,16 +1288,16 @@ fn print_human(argv: &[String], j: &J) {
         }
     }
     // List views: one row per item, key fields only.
-    for key in ["users", "inbounds", "outbounds", "groups", "dns_tunnels"] {
+    for key in ["users", "inbounds", "outbounds", "dns_tunnels"] {
         if let Some(J::Arr(items)) = j.get(key) {
             if items.is_empty() {
                 println!("(no {})", key);
                 return;
             }
             const FIELDS: &[&str] = &[
-                "id", "name", "protocol", "kind", "strategy", "port",
+                "id", "name", "protocol", "kind", "routing_mode", "port",
                 "listen_port", "upstream_port", "domain", "host", "enabled",
-                "selected", "members", "sub_enabled", "expiry_unix",
+                "selected_outbound", "outbounds", "sub_enabled", "expiry_unix",
             ];
             for it in items {
                 let cells: Vec<String> = FIELDS.iter()
@@ -1329,7 +1315,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.2.3 — CLI/API-only server panel (sing-box core)
+acheron 0.2.4 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output
@@ -1339,13 +1325,17 @@ Usage:
 Commands:
   status | health | version | sync [--show-config] | help
   users list|get|add|edit|remove [id-or-name] [--name N] [--expiry-unix T]
-        [--traffic-limit-bytes N] [--outbound-group G] [--enabled true|false]
+        [--traffic-limit-bytes N] [--enabled true|false]
         [--rotate-token] [--rotate-uuid] [--secrets]
-        attach outbounds: --json '{\"outbounds\":[\"direct\",\"socks1\"]}'
-        (dedicated user-<id> group; WS sub: base + one random-path config per outbound, same UUID)
+        attach outbounds directly (no groups):
+        --json '{\"outbounds\":[\"direct\",\"socks1\"],\"selected_outbound\":\"socks1\",\"routing_mode\":\"selector\"}'
+        routing_mode: selector|urltest|fallback; empty outbounds = inherit inbound
+        WS sub: base + one random-path config per attached outbound, same UUID
   inbounds list|get|create|edit|remove|enable|disable [id]
         [--name N] [--protocol P] [--port N] [--sni S] [--path /ws]
-        [--service-name S] [--host H] [--outbound-group G]
+        [--service-name S] [--host H]
+        attach: --json '{\"outbounds\":[\"direct\"],\"selected_outbound\":\"direct\",\"routing_mode\":\"selector\"}'
+        (user attachment wins over inbound; empty inbound attachment = direct)
         protocols: vless-reality vless-ws vless-grpc vmess-ws vmess-tcp
                    trojan shadowsocks anytls hysteria2 tuic mtproto
         mtproto: fake-TLS via mtg sidecar; sni=front domain (default
@@ -1355,12 +1345,10 @@ Commands:
         [--name N] [--kind K] [--host H] [--port N] [--username U]
         [--password P] [--uuid U] [--sni S] [--region R] ...
         kinds: direct socks http wireguard awg openvpn xray tor psiphon warp
-        activate = select in default group; sleep/wake = helper stop/start
+        activate = enable + attach/select on every inbound (users with own
+        attachment untouched); sleep/wake = helper stop/start
         (tor/psiphon/awg/openvpn/xray; no-op note for other kinds)
         export prints the full secret-bearing object; import reads one back
-  groups list|get|create|edit|remove [id] [--name N]
-        [--strategy urltest|selector|fallback] [--json '{\"members\":[..]}']
-        [--selected outbound-id]
   sub fetch [--user id|--token T] [--format base64|plain|singbox|clash]
   sub check <token-or-uuid>
   sub-settings get|set [--host H] [--port N] [--sni S] [--fingerprint F]

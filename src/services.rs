@@ -105,6 +105,53 @@ pub fn stop_singbox() -> Result<J, String> {
     helpers::stop_key("singbox")
 }
 
+/// Reconcile the running sing-box with the config sync just wrote.
+/// `before` is the config text from before the sync. A running core
+/// with a changed config is restarted (otherwise it keeps serving
+/// the old users/attachments: new variant paths 404 behind a
+/// healthy front, CF and direct alike). A stopped core stays
+/// stopped (nuclear-stop / manual stop is respected) unless the
+/// wsfront is up and needs its loopback inbounds. `front_failed`
+/// (front needed but not running) keeps the running core untouched:
+/// it still owns the public WS port with the last working config.
+pub fn reconcile_singbox(state: &State, before: &str, front_failed: bool) -> J {
+    let running = helpers::is_running("singbox");
+    let after = fs::read_to_string(singbox_config_path()).unwrap_or_default();
+    let changed = after != before;
+    let report = |action: &str, ok: bool, error: &str| {
+        obj(vec![
+            ("ok", b(ok)),
+            ("service", s("singbox")),
+            ("running", b(helpers::is_running("singbox"))),
+            ("pid", n(read_pid("singbox").unwrap_or(0))),
+            ("config_changed", b(changed)),
+            ("action", s(action)),
+            ("error", s(error)),
+        ])
+    };
+    if front_failed {
+        return report(
+            "kept-last-working",
+            false,
+            "wsfront needed but not running; sing-box left on last working config",
+        );
+    }
+    if running && changed {
+        let _ = stop_singbox();
+        return match start_singbox() {
+            Ok(_) => report("restarted", true, ""),
+            Err(e) => report("restart-failed", false, &e),
+        };
+    }
+    if !running && crate::singbox::wsfront_needed(state) && helpers::is_running("wsfront") {
+        return match start_singbox() {
+            Ok(_) => report("started", true, ""),
+            Err(e) => report("start-failed", false, &e),
+        };
+    }
+    report(if running { "unchanged" } else { "stopped" }, true, "")
+}
+
 // --------------------------------------------------------------- wsfront
 //
 // Xray path-demux front for WS outbound variants (see singbox.rs).
@@ -134,6 +181,13 @@ pub fn start_wsfront(state: &State) -> Result<J, String> {
     let running = helpers::is_running("wsfront");
     let on_disk = fs::read_to_string(&cfg_path).unwrap_or_default();
     if running && on_disk == text {
+        // Front healthy but its loopback sing-box died: revive it,
+        // otherwise every variant (CF and direct) fails behind a
+        // front that looks up. Config-change restarts are handled
+        // by reconcile_singbox in the mutation path.
+        if !helpers::is_running("singbox") {
+            start_singbox()?;
+        }
         return Ok(wsfront_status(state));
     }
     let bin = helpers::ensure_helper("xray").map_err(|e| {
@@ -474,6 +528,22 @@ pub fn cloudflared_status(state: &State) -> J {
                 ""
             }),
         ),
+        // Dashboard origin settings the tunnel hostname must use for
+        // WS variants to connect (named/token tunnels are configured
+        // in the Cloudflare dashboard, Acheron cannot set them):
+        // service https://localhost:<ws-port>, No TLS Verify ON,
+        // HTTP2 Origin OFF (the Xray front speaks ALPN http/1.1;
+        // an h2-only origin handshake is rejected), HTTP Host
+        // Header and Origin Server Name empty.
+        (
+            "origin_service",
+            s(&format!(
+                "https://localhost:{}",
+                cloudflared_target_port(state)
+            )),
+        ),
+        ("origin_no_tls_verify", b(true)),
+        ("origin_http2", b(false)),
         (
             "helper_present",
             b(helpers::find_helper("cloudflared").is_some()),
