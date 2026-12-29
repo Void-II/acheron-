@@ -49,6 +49,8 @@ pub fn serve(port: i64) -> Result<J, String> {
         std::thread::spawn(move || {
             let _ = services::sync_mtproto(&st);
             let _ = services::sync_wsfront(&st);
+            // Attached tor/psiphon/etc. helpers come back with the panel.
+            let _ = crate::helpers::sync_helpers(&st);
             if st.cloudflared.enabled && !services::is_running("cloudflared") {
                 let _ = services::start_cloudflared(&st);
             }

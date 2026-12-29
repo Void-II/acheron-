@@ -206,6 +206,15 @@ fn finish(st: &State, mut result: J) -> R {
         "singbox",
         services::reconcile_singbox(&healed, &before, front_failed),
     );
+    // Attached helper outbounds (tor/psiphon/awg/...) auto-start here;
+    // client traffic cannot wake a dead helper. Failures are named
+    // and flip ok — never masked behind ok:true.
+    let helpers_report = helpers::sync_helpers(&healed);
+    let helpers_ok = helpers_report.get_bool("ok");
+    set(&mut result, "helpers", helpers_report);
+    if !helpers_ok || front_failed {
+        set(&mut result, "ok", b(false));
+    }
     Ok(result)
 }
 fn save_only(st: &State) -> Result<(), ApiErr> {
@@ -493,16 +502,22 @@ pub fn dispatch(words: &[String], p: &J) -> R {
             let wsfront = services::sync_wsfront(&healed);
             let front_failed =
                 singbox::wsfront_needed(&healed) && !wsfront.get_bool("running");
+            let helpers_report = helpers::sync_helpers(&healed);
+            let helpers_ok = helpers_report.get_bool("ok");
             let mut r = ok(vec![
                 ("sync", report),
                 ("mtproto", services::sync_mtproto(&healed)),
                 ("cloudflared", services::sync_cloudflared(&healed)),
                 ("wsfront", wsfront),
+                ("helpers", helpers_report),
                 (
                     "singbox",
                     services::reconcile_singbox(&healed, &before, front_failed),
                 ),
             ]);
+            if !helpers_ok || front_failed {
+                set(&mut r, "ok", b(false));
+            }
             if p.get_bool("show_config") || p.get_bool("show-config") {
                 set(&mut r, "config", singbox::generate(&st));
             }
@@ -1315,7 +1330,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.2.4 — CLI/API-only server panel (sing-box core)
+acheron 0.2.5 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output

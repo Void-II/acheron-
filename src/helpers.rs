@@ -89,19 +89,18 @@ pub const HELPERS: &[HelperDef] = &[
         sha256_arm64: "",
     },
     HelperDef {
-        // wireproxy (pufferffish/wireproxy) with AmneziaWG support is the
-        // "wireproxy-awg" build. Upstream wireproxy releases do not publish a
-        // stable asset name we can pin confidently, so a URL must be supplied
-        // via ACH_HELPER_URL_WIREPROXY_AWG (or drop the binary into bin/).
+        // artem-russkikh/wireproxy-awg pinned release (same pin Grandgetta
+        // ships); tarball contains `wireproxy`, installed as wireproxy-awg.
+        // SHA-256 from the release checksums.txt.
         name: "wireproxy-awg",
-        version: "unpinned",
+        version: "v1.0.18",
         bin: "wireproxy-awg",
-        url: "",
-        archive: "raw",
-        inner: "",
-        source: "https://github.com/pufferffish/wireproxy (AmneziaWG fork/build)",
-        sha256_amd64: "",
-        sha256_arm64: "",
+        url: "https://github.com/artem-russkikh/wireproxy-awg/releases/download/{version}/wireproxy_linux_{arch}.tar.gz",
+        archive: "tar.gz",
+        inner: "wireproxy",
+        source: "https://github.com/artem-russkikh/wireproxy-awg",
+        sha256_amd64: "6b9c6d10308cfe8b593b694473ae1feba9f6d91e81db01ea4f9f6a03ec673084",
+        sha256_arm64: "ee05ae8426b78947832c95c39596d5e778f4d485e8208683264c08064f82e7a3",
     },
     HelperDef {
         // No official static OpenVPN binary is published. Use a system
@@ -130,18 +129,18 @@ pub const HELPERS: &[HelperDef] = &[
         sha256_arm64: "",
     },
     HelperDef {
-        // Psiphon tunnel core binaries are published in
-        // Psiphon-Labs/psiphon-tunnel-core-binaries; asset naming/branch is
-        // not a versioned release, so we require ACH_HELPER_URL_PSIPHON
-        // rather than pinning a moving target silently.
+        // Psiphon tunnel core pinned to an exact commit of
+        // Psiphon-Labs/psiphon-tunnel-core-binaries (same pin Grandgetta
+        // ships, proven on Altare). Upstream publishes linux x86_64 only;
+        // arm64 gets a named error, not a wrong-arch binary.
         name: "psiphon",
-        version: "unpinned",
+        version: "5ef8dc79",
         bin: "psiphon-tunnel-core",
-        url: "",
+        url: "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/5ef8dc79dc7cb19b0db998bbe6c595e856f49439/linux/psiphon-tunnel-core-x86_64",
         archive: "raw",
         inner: "",
         source: "https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries",
-        sha256_amd64: "",
+        sha256_amd64: "1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb",
         sha256_arm64: "",
     },
     HelperDef {
@@ -279,6 +278,13 @@ fn download_url(def: &HelperDef) -> Result<String, String> {
         ));
     }
     let (a, a2) = arch();
+    if def.name == "psiphon" && a != "amd64" {
+        return Err(
+            "psiphon: upstream publishes linux x86_64 only, no arm64 ConsoleClient; \
+             drop a binary at bin/psiphon-tunnel-core or set ACH_HELPER_URL_PSIPHON"
+                .to_string(),
+        );
+    }
     Ok(def
         .url
         .replace("{version}", def.version)
@@ -513,37 +519,20 @@ fn download_and_install(def: &HelperDef) -> Result<PathBuf, String> {
             let stage = dir.join(format!(".{}-extract", def.bin));
             let _ = fs::remove_dir_all(&stage);
             fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-            let res = if archive == "tar.gz" {
-                Command::new("tar")
-                    .arg("-xzf")
-                    .arg(&tmp)
-                    .arg("-C")
-                    .arg(&stage)
-                    .output()
-            } else {
-                Command::new("unzip")
-                    .args(["-o", "-q"])
-                    .arg(&tmp)
-                    .arg("-d")
-                    .arg(&stage)
-                    .output()
-            };
-            let out = res.map_err(|e| {
-                format!(
-                    "cannot run {} to extract {}: {}",
-                    if archive == "tar.gz" { "tar" } else { "unzip" },
-                    def.name,
-                    e
-                )
-            })?;
-            if !out.status.success() {
+            // Built-in extraction first: bare sandboxes have no unzip
+            // (live failure 2026-12-29: wsfront dead, xray zip stranded).
+            // python3 zipfile/tarfile is the fallback, then tar/unzip.
+            if let Err(e) = extract_archive(&tmp, archive, &stage) {
                 let _ = fs::remove_dir_all(&stage);
-                let _ = fs::remove_file(&tmp);
-                return Err(format!(
-                    "extracting {} failed: {}",
-                    def.name,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+                let _ = fs::create_dir_all(&stage);
+                if let Err(e2) = extract_via_python(&tmp, archive, &stage) {
+                    let _ = fs::remove_dir_all(&stage);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "extracting {} failed (built-in: {}; python3 fallback: {})",
+                        def.name, e, e2
+                    ));
+                }
             }
             let (a, _) = arch();
             let inner = def
@@ -576,6 +565,389 @@ fn download_and_install(def: &HelperDef) -> Result<PathBuf, String> {
         return Err(format!("{} installed at {} but is not executable", def.name, dest.display()));
     }
     Ok(dest)
+}
+
+// ------------------------------------------------- built-in extraction
+//
+// std-only zip (stored+deflate) and tar.gz extraction so helper
+// downloads work on bare sandboxes without unzip/tar. DEFLATE is
+// RFC 1951; zip reads the central directory; tar reads ustar blocks.
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+}
+impl<'a> BitReader<'a> {
+    fn bits(&mut self, n: u32) -> Result<u32, String> {
+        let mut v = 0u32;
+        for i in 0..n {
+            if self.pos >= self.data.len() {
+                return Err("deflate: unexpected end".into());
+            }
+            let b = (self.data[self.pos] >> self.bit) & 1;
+            v |= (b as u32) << i;
+            self.bit += 1;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.pos += 1;
+            }
+        }
+        Ok(v)
+    }
+    fn align_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+impl Huffman {
+    fn new(lengths: &[u8]) -> Huffman {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            counts[l as usize] += 1;
+        }
+        counts[0] = 0;
+        let mut offs = [0u16; 16];
+        for i in 1..16 {
+            offs[i] = offs[i - 1] + counts[i - 1];
+        }
+        let mut symbols = vec![0u16; lengths.iter().filter(|&&l| l > 0).count()];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                symbols[offs[l as usize] as usize] = sym as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        Huffman { counts, symbols }
+    }
+    fn decode(&self, br: &mut BitReader) -> Result<u16, String> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= br.bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - first < count {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("deflate: bad huffman code".into())
+    }
+}
+
+const LEN_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+const LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut br = BitReader { data, pos: 0, bit: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let bfinal = br.bits(1)?;
+        let btype = br.bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                if br.pos + 4 > data.len() {
+                    return Err("deflate: stored block truncated".into());
+                }
+                let len = u16::from_le_bytes([data[br.pos], data[br.pos + 1]]) as usize;
+                br.pos += 4;
+                if br.pos + len > data.len() {
+                    return Err("deflate: stored block overrun".into());
+                }
+                out.extend_from_slice(&data[br.pos..br.pos + len]);
+                br.pos += len;
+            }
+            1 | 2 => {
+                let (lit, dist) = if btype == 1 {
+                    let mut l = [8u8; 288];
+                    for x in l.iter_mut().take(144).skip(0) { *x = 8; }
+                    for x in l.iter_mut().take(256).skip(144) { *x = 9; }
+                    for x in l.iter_mut().take(280).skip(256) { *x = 7; }
+                    for x in l.iter_mut().skip(280) { *x = 8; }
+                    (Huffman::new(&l), Huffman::new(&[5u8; 30]))
+                } else {
+                    let hlit = br.bits(5)? as usize + 257;
+                    let hdist = br.bits(5)? as usize + 1;
+                    let hclen = br.bits(4)? as usize + 4;
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut clen = [0u8; 19];
+                    for i in 0..hclen {
+                        clen[ORDER[i]] = br.bits(3)? as u8;
+                    }
+                    let ch = Huffman::new(&clen);
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        let sym = ch.decode(&mut br)?;
+                        match sym {
+                            0..=15 => {
+                                lengths[i] = sym as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return Err("deflate: repeat with no previous".into());
+                                }
+                                let prev = lengths[i - 1];
+                                let rep = 3 + br.bits(2)? as usize;
+                                for _ in 0..rep {
+                                    if i >= lengths.len() { return Err("deflate: length overrun".into()); }
+                                    lengths[i] = prev;
+                                    i += 1;
+                                }
+                            }
+                            17 => {
+                                let rep = 3 + br.bits(3)? as usize;
+                                i += rep;
+                            }
+                            18 => {
+                                let rep = 11 + br.bits(7)? as usize;
+                                i += rep;
+                            }
+                            _ => return Err("deflate: bad length symbol".into()),
+                        }
+                    }
+                    if i > lengths.len() {
+                        return Err("deflate: length overrun".into());
+                    }
+                    (
+                        Huffman::new(&lengths[..hlit]),
+                        Huffman::new(&lengths[hlit..]),
+                    )
+                };
+                loop {
+                    let sym = lit.decode(&mut br)?;
+                    match sym {
+                        0..=255 => out.push(sym as u8),
+                        256 => break,
+                        257..=285 => {
+                            let idx = (sym - 257) as usize;
+                            if idx >= 29 {
+                                return Err("deflate: bad length code".into());
+                            }
+                            let len = LEN_BASE[idx] + br.bits(LEN_EXTRA[idx])? as usize;
+                            let dsym = dist.decode(&mut br)? as usize;
+                            if dsym >= 30 {
+                                return Err("deflate: bad distance code".into());
+                            }
+                            let d = DIST_BASE[dsym] + br.bits(DIST_EXTRA[dsym])? as usize;
+                            if d > out.len() {
+                                return Err("deflate: distance too far".into());
+                            }
+                            let start = out.len() - d;
+                            for k in 0..len {
+                                let byte = out[start + k];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return Err("deflate: bad literal/length".into()),
+                    }
+                }
+            }
+            _ => return Err("deflate: reserved block type".into()),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+        return Err("not gzip".into());
+    }
+    let flg = data[3];
+    let mut pos = 10usize;
+    if flg & 0x04 != 0 {
+        if pos + 2 > data.len() { return Err("gzip truncated".into()); }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + xlen;
+    }
+    for flag in [0x08u8, 0x10] {
+        if flg & flag != 0 {
+            while pos < data.len() && data[pos] != 0 { pos += 1; }
+            pos += 1;
+        }
+    }
+    if flg & 0x02 != 0 {
+        pos += 2;
+    }
+    if pos >= data.len() {
+        return Err("gzip truncated".into());
+    }
+    inflate(&data[pos..])
+}
+
+fn safe_join(stage: &Path, name: &str) -> Option<PathBuf> {
+    let mut p = stage.to_path_buf();
+    for part in name.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        p.push(part);
+    }
+    Some(p)
+}
+
+fn extract_zip(data: &[u8], stage: &Path) -> Result<(), String> {
+    // End of central directory: scan last 64k for PK\x05\x06.
+    let start = data.len().saturating_sub(65557);
+    let mut eocd = None;
+    for i in (start..data.len().saturating_sub(21)).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or("zip: no end-of-central-directory")?;
+    let rd16 = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]) as usize;
+    let rd32 = |o: usize| {
+        u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as usize
+    };
+    let count = rd16(eocd + 10);
+    let mut pos = rd32(eocd + 16);
+    let mut extracted = 0usize;
+    for _ in 0..count {
+        if pos + 46 > data.len() || &data[pos..pos + 4] != b"PK\x01\x02" {
+            return Err("zip: bad central directory".into());
+        }
+        let method = rd16(pos + 10);
+        let comp_size = rd32(pos + 20);
+        let name_len = rd16(pos + 28);
+        let extra_len = rd16(pos + 30);
+        let comment_len = rd16(pos + 32);
+        let local_off = rd32(pos + 42);
+        let name = String::from_utf8_lossy(&data[pos + 46..pos + 46 + name_len]).to_string();
+        pos += 46 + name_len + extra_len + comment_len;
+        if name.ends_with('/') {
+            continue;
+        }
+        if local_off + 30 > data.len() || &data[local_off..local_off + 4] != b"PK\x03\x04" {
+            return Err("zip: bad local header".into());
+        }
+        let lname = rd16(local_off + 26);
+        let lextra = rd16(local_off + 28);
+        let data_start = local_off + 30 + lname + lextra;
+        if data_start + comp_size > data.len() {
+            return Err("zip: entry overrun".into());
+        }
+        let comp = &data[data_start..data_start + comp_size];
+        let bytes = match method {
+            0 => comp.to_vec(),
+            8 => inflate(comp)?,
+            m => return Err(format!("zip: unsupported method {}", m)),
+        };
+        let dest = safe_join(stage, &name).ok_or("zip: unsafe path")?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+        extracted += 1;
+    }
+    if extracted == 0 {
+        return Err("zip: no files".into());
+    }
+    Ok(())
+}
+
+fn extract_tar(data: &[u8], stage: &Path) -> Result<(), String> {
+    let mut pos = 0usize;
+    let mut extracted = 0usize;
+    while pos + 512 <= data.len() {
+        let block = &data[pos..pos + 512];
+        if block.iter().all(|&x| x == 0) {
+            break;
+        }
+        let name = String::from_utf8_lossy(&block[0..100])
+            .trim_end_matches('\0')
+            .to_string();
+        let prefix = String::from_utf8_lossy(&block[345..500])
+            .trim_end_matches('\0')
+            .to_string();
+        let full = if prefix.is_empty() {
+            name
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let size_str = String::from_utf8_lossy(&block[124..136]).to_string();
+        let size = usize::from_str_radix(size_str.trim().trim_end_matches('\0').trim(), 8)
+            .unwrap_or(0);
+        let typeflag = block[156];
+        pos += 512;
+        if pos + size > data.len() {
+            return Err("tar: entry overrun".into());
+        }
+        if typeflag == b'0' || typeflag == 0 {
+            if let Some(dest) = safe_join(stage, &full) {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(&dest, &data[pos..pos + size]).map_err(|e| e.to_string())?;
+                extracted += 1;
+            }
+        }
+        pos += (size + 511) / 512 * 512;
+    }
+    if extracted == 0 {
+        return Err("tar: no files".into());
+    }
+    Ok(())
+}
+
+pub fn extract_archive(archive_path: &Path, kind: &str, stage: &Path) -> Result<(), String> {
+    let data = fs::read(archive_path).map_err(|e| e.to_string())?;
+    match kind {
+        "zip" => extract_zip(&data, stage),
+        "tar.gz" => extract_tar(&gunzip(&data)?, stage),
+        other => Err(format!("unsupported archive kind: {}", other)),
+    }
+}
+
+fn extract_via_python(archive_path: &Path, kind: &str, stage: &Path) -> Result<(), String> {
+    let script = if kind == "zip" {
+        "import zipfile,sys;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])"
+    } else {
+        "import tarfile,sys;tarfile.open(sys.argv[1]).extractall(sys.argv[2])"
+    };
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(archive_path)
+        .arg(stage)
+        .output()
+        .map_err(|e| format!("cannot run python3: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 fn find_in_tree(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -636,34 +1008,94 @@ pub fn helper_status() -> J {
 // ------------------------------------------------------- instance lifecycle
 
 /// Deterministic local SOCKS port for a helper-backed outbound. Must match
-/// singbox.rs routing: tor 9050, psiphon 19081, awg 19100+idx,
-/// openvpn 19200+idx, xray 19300+idx (idx = index in state.outbounds).
+/// singbox.rs routing. Per-instance: tor 9050+n, psiphon 18081+n
+/// (n = index among same-kind outbounds; first instance keeps the legacy
+/// tor port), awg 19100+idx, openvpn 19200+idx, xray 19300+idx
+/// (idx = index in state.outbounds). extra.socks_port overrides any kind.
+/// Before 0.2.5 every tor shared 9050 and every psiphon 19081, so
+/// multi-instance countries collided on one process/port.
 pub fn socks_port(state: &State, outbound: &Outbound) -> Option<i64> {
+    if !is_helper_kind(&outbound.kind) {
+        return None;
+    }
+    let override_port = outbound.extra.get_i64("socks_port");
+    if override_port > 0 && override_port <= 65535 {
+        return Some(override_port);
+    }
     let idx = state
         .outbounds
         .iter()
         .position(|o| o.id == outbound.id)
         .unwrap_or(0) as i64;
+    let kind_idx = state
+        .outbounds
+        .iter()
+        .filter(|o| o.kind == outbound.kind)
+        .position(|o| o.id == outbound.id)
+        .unwrap_or(0) as i64;
     match outbound.kind.as_str() {
-        "tor" => Some(9050),
-        "psiphon" => Some(19081),
-        "awg" => Some(if outbound.extra.get_i64("socks_port") > 0 {
-            outbound.extra.get_i64("socks_port")
-        } else {
-            19100 + idx
-        }),
-        "openvpn" => Some(if outbound.extra.get_i64("socks_port") > 0 {
-            outbound.extra.get_i64("socks_port")
-        } else {
-            19200 + idx
-        }),
-        "xray" => Some(if outbound.extra.get_i64("socks_port") > 0 {
-            outbound.extra.get_i64("socks_port")
-        } else {
-            19300 + idx
-        }),
+        "tor" => Some(9050 + kind_idx),
+        "psiphon" => Some(18081 + kind_idx),
+        "awg" => Some(19100 + idx),
+        "openvpn" => Some(19200 + idx),
+        "xray" => Some(19300 + idx),
         _ => None,
     }
+}
+
+/// Helper outbounds that must be running: enabled, attached to an active
+/// user or an enabled inbound (attached list or selected). These
+/// auto-start on sync/serve and never idle-sleep — a client variant
+/// connect cannot wake a dead helper by itself (live failure 2026-12-29).
+pub fn attached_helper_outbounds(state: &State) -> Vec<Outbound> {
+    let mut ids: Vec<String> = Vec::new();
+    let push = |id: &str, ids: &mut Vec<String>| {
+        if !id.is_empty() && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    };
+    for u in state.users.iter().filter(|u| u.active()) {
+        for id in &u.outbounds {
+            push(id, &mut ids);
+        }
+        push(&u.selected_outbound.clone(), &mut ids);
+    }
+    for i in state.inbounds.iter().filter(|i| i.enabled) {
+        for id in &i.outbounds {
+            push(id, &mut ids);
+        }
+        push(&i.selected_outbound.clone(), &mut ids);
+    }
+    state
+        .outbounds
+        .iter()
+        .filter(|o| o.enabled && is_helper_kind(&o.kind) && ids.contains(&o.id))
+        .cloned()
+        .collect()
+}
+
+pub fn is_attached_helper(state: &State, outbound: &Outbound) -> bool {
+    attached_helper_outbounds(state)
+        .iter()
+        .any(|o| o.id == outbound.id)
+}
+
+/// Start every attached helper; failures named per outbound, ok=false
+/// if any attached helper failed (never masked).
+pub fn sync_helpers(state: &State) -> J {
+    let mut results = Vec::new();
+    let mut ok = true;
+    for ob in attached_helper_outbounds(state) {
+        let r = start_helper(state, &ob);
+        if !r.get_bool("ok") {
+            ok = false;
+        }
+        results.push(r);
+    }
+    obj(vec![
+        ("ok", b(ok)),
+        ("attached", arr(results)),
+    ])
 }
 
 pub fn is_helper_kind(kind: &str) -> bool {
@@ -715,6 +1147,17 @@ pub fn read_pid(key: &str) -> Option<i64> {
 
 pub fn is_running(key: &str) -> bool {
     read_pid(key).map(pid_alive).unwrap_or(false)
+}
+
+pub fn port_listening(port: i64) -> bool {
+    if port <= 0 || port > 65535 {
+        return false;
+    }
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port as u16)),
+        Duration::from_millis(400),
+    )
+    .is_ok()
 }
 
 /// Spawn a detached process (survives this CLI invocation), stdout+stderr
@@ -863,6 +1306,14 @@ pub fn check_idle(state: &State) -> J {
     let mut slept = Vec::new();
     let mut kept = Vec::new();
     for ob in &state.outbounds {
+        // Attached helpers stay running: client traffic cannot wake
+        // them, so idle-sleeping one breaks its variant configs.
+        if is_attached_helper(state, ob) {
+            if is_running(&instance_key(ob)) {
+                kept.push(s(&ob.id));
+            }
+            continue;
+        }
         let limit = match idle_limit_secs(&ob.kind) {
             Some(l) => l,
             None => continue,
@@ -1069,30 +1520,100 @@ pub fn start_helper_result(state: &State, outbound: &Outbound) -> Result<J, Stri
         "tor" => {
             let data = dir.join("tor-data");
             fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-            vec![
+            let mut a = vec![
                 "--SocksPort".into(),
                 format!("127.0.0.1:{}", port),
                 "--DataDirectory".into(),
                 data.display().to_string(),
                 "--ClientOnly".into(),
                 "1".into(),
-            ]
+            ];
+            // Per-instance exit country: region field or extra.country,
+            // 2-letter code (e.g. DE). StrictNodes pins it.
+            let country = {
+                let c = if !outbound.region.trim().is_empty() {
+                    outbound.region.trim().to_string()
+                } else {
+                    outbound.extra.get_str("country").trim().to_string()
+                };
+                c.to_lowercase()
+            };
+            if country.len() == 2 && country.chars().all(|c| c.is_ascii_alphabetic()) {
+                a.push("--ExitNodes".into());
+                a.push(format!("{{{}}}", country));
+                a.push("--StrictNodes".into());
+                a.push("1".into());
+            }
+            a
         }
         "psiphon" => {
-            // Psiphon tunnel core client config. PropagationChannelId /
-            // SponsorId embedded values come from extra if the admin has
-            // them; without them psiphon may refuse to connect — that shows
-            // up honestly in logs/helper-<id>.log, we do not fake it.
+            // Full public-client bootstrap config (same defaults
+            // Grandgetta ships and proved on Altare): empty
+            // PropagationChannelId made tunnel-core exit at startup
+            // ("propagation channel ID is missing"). extra overrides win.
+            let region = {
+                let r = if !outbound.region.trim().is_empty() {
+                    outbound.region.trim().to_string()
+                } else {
+                    outbound.extra.get_str("country").trim().to_string()
+                };
+                r.to_uppercase()
+            };
+            let chan = {
+                let v = outbound.extra.get_str("propagation_channel_id");
+                if v.is_empty() { "92AACC5BABE0944C" } else { v }
+            };
+            let sponsor = {
+                let v = outbound.extra.get_str("sponsor_id");
+                if v.is_empty() { "1BC527D3D09985CF" } else { v }
+            };
+            let urls = |suffix: &str| {
+                arr(
+                    [
+                        "https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/",
+                        "https://www.blogsfmcancercitizen.com/web/mjr4-p23r-puwl/",
+                        "https://www.herbxdiiincorporated.com/web/mjr4-p23r-puwl/",
+                        "https://www.xydiamonddbexpert.com/web/mjr4-p23r-puwl/",
+                    ]
+                    .iter()
+                    .map(|base| {
+                        obj(vec![
+                            ("URL", s(&util::b64_encode(format!("{}{}", base, suffix).as_bytes()))),
+                            ("OnlyAfterAttempts", n(0)),
+                            ("SkipVerify", b(false)),
+                        ])
+                    })
+                    .collect(),
+                )
+            };
             let cfg = obj(vec![
-                ("LocalSocksProxyPort", n(port)),
-                ("LocalHttpProxyPort", n(0)),
-                ("EgressRegion", s(&outbound.region)),
+                ("PropagationChannelId", s(chan)),
+                ("SponsorId", s(sponsor)),
+                ("RemoteServerListURLs", urls("server_list_compressed")),
+                ("ObfuscatedServerListRootURLs", urls("osl")),
                 (
-                    "PropagationChannelId",
-                    s(outbound.extra.get_str("propagation_channel_id")),
+                    "RemoteServerListSignaturePublicKey",
+                    s("MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM="),
                 ),
-                ("SponsorId", s(outbound.extra.get_str("sponsor_id"))),
+                (
+                    "ServerEntrySignaturePublicKey",
+                    s("sHuUVTWaRyh5pZwy4UguSgkwmBe0EHtJJkoF5WrxmvA="),
+                ),
+                (
+                    "ExchangeObfuscationKey",
+                    s("DpXzloJk1Hw6aSzmKKky0xcahsEHubch81Mi6K0XMlU="),
+                ),
+                ("UseIndistinguishableTLS", b(true)),
+                ("LocalSocksProxyPort", n(port)),
+                ("DisableLocalHTTPProxy", b(true)),
+                // Interface NAME, not IP; empty = loopback default.
+                // "127.0.0.1" here killed tunnel-core on Altare.
+                ("ListenInterface", s("")),
+                ("EgressRegion", s(&region)),
                 ("DataRootDirectory", s(&dir.display().to_string())),
+                ("EstablishTunnelTimeoutSeconds", n(0)),
+                ("EmitDiagnosticNotices", b(true)),
+                ("EmitBytesTransferred", b(false)),
             ]);
             let cfg_path = dir.join("psiphon.config");
             let _ = fs::write(&cfg_path, cfg.pretty());
@@ -1156,16 +1677,58 @@ pub fn start_helper_result(state: &State, outbound: &Outbound) -> Result<J, Stri
         _ => unreachable!(),
     };
 
+    // Stale process from an older config/port (e.g. pre-0.2.5 shared
+    // psiphon port): alive but not listening on this instance's port
+    // means restart it, never report the zombie as running.
+    if is_running(&key) && port > 0 && !port_listening(port) {
+        std::thread::sleep(Duration::from_millis(600));
+        if is_running(&key) && !port_listening(port) {
+            let _ = stop_key(&key);
+        }
+    }
     let pid = spawn_detached(&key, &bin, &args, &[])?;
     touch_last_used(outbound);
+    // Wait for the SOCKS port: "running" without listening is the
+    // exact false-ok that left variants dead. Tor/Psiphon open their
+    // local proxy early; tunnel bootstrap continues after.
+    let mut listening = port <= 0 || port_listening(port);
+    if !listening && matches!(outbound.kind.as_str(), "tor" | "psiphon" | "awg" | "xray") {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if !pid_alive(pid) {
+                break;
+            }
+            if port_listening(port) {
+                listening = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    if !pid_alive(pid) {
+        return Err(format!(
+            "{} helper exited; last log lines:\n{}",
+            outbound.kind,
+            tail_file(&log_dir().join(format!("{}.log", key)), 15)
+        ));
+    }
     Ok(obj(vec![
-        ("ok", b(true)),
+        ("ok", b(listening)),
         ("id", s(&outbound.id)),
         ("kind", s(&outbound.kind)),
         ("helper", s(helper)),
         ("pid", n(pid)),
         ("socks_port", n(port)),
         ("running", b(pid_alive(pid))),
+        ("listening", b(listening)),
+        (
+            "error",
+            s(if listening {
+                ""
+            } else {
+                "helper running but SOCKS port not listening yet; check helper log"
+            }),
+        ),
     ]))
 }
 
@@ -1225,15 +1788,36 @@ pub fn sleep(state: &State, outbound: &Outbound) -> J {
 pub fn helper_instance_status(state: &State, outbound: &Outbound) -> J {
     let key = instance_key(outbound);
     let pid = read_pid(&key).unwrap_or(0);
+    let running = pid_alive(pid);
+    let needed = is_attached_helper(state, outbound);
+    let port = socks_port(state, outbound).unwrap_or(0);
+    let listening = running && port > 0 && port_listening(port);
+    let helper_present = helper_name_for(&outbound.kind)
+        .map(|h| find_helper(h).is_some())
+        .unwrap_or(false);
+    let error = if needed && !helper_present {
+        "helper binary missing; sync downloads it or install on PATH"
+    } else if needed && !running {
+        "attached helper not running; sync/serve autostart should start it"
+    } else if needed && running && !listening {
+        "helper running but SOCKS port not listening"
+    } else {
+        ""
+    };
     obj(vec![
         ("id", s(&outbound.id)),
         ("name", s(&outbound.name)),
         ("kind", s(&outbound.kind)),
         ("helper", b(is_helper_kind(&outbound.kind))),
-        ("running", b(pid_alive(pid))),
+        ("needed", b(needed)),
+        ("attached", b(needed)),
+        ("helper_present", b(helper_present)),
+        ("running", b(running)),
+        ("listening", b(listening)),
         ("pid", n(pid)),
-        ("socks_port", n(socks_port(state, outbound).unwrap_or(0))),
+        ("socks_port", n(port)),
         ("last_used", n(last_used(outbound))),
+        ("error", s(error)),
     ])
 }
 
@@ -1242,7 +1826,8 @@ pub fn helper_instance_status(state: &State, outbound: &Outbound) -> J {
 fn curl_exit_ip(proxy_args: &[String]) -> (Option<String>, i64, String) {
     let start = Instant::now();
     let mut cmd = Command::new("curl");
-    cmd.args(["-s", "--max-time", "15", "--connect-timeout", "8"]);
+    // Generous: first Tor circuit / Psiphon tunnel after wake is slow.
+    cmd.args(["-s", "--max-time", "45", "--connect-timeout", "20"]);
     cmd.args(proxy_args);
     cmd.arg("https://api.ipify.org");
     match cmd.output() {
@@ -1344,16 +1929,22 @@ pub fn test_outbound(state: &State, outbound: &Outbound) -> J {
         "tor" | "psiphon" | "awg" | "openvpn" | "xray" => {
             let key = instance_key(outbound);
             if !is_running(&key) {
-                return base(
-                    false,
-                    "",
-                    0,
-                    &format!(
-                        "{} helper is not running; wake/start it first (acheron api outbounds wake {})",
-                        outbound.kind, outbound.id
-                    ),
-                    vec![],
-                );
+                // Test wakes the helper itself; demanding a manual wake
+                // first was the live Tor failure.
+                let wake = start_helper(state, outbound);
+                if !wake.get_bool("ok") {
+                    return base(
+                        false,
+                        "",
+                        0,
+                        &format!(
+                            "{} helper wake failed: {}",
+                            outbound.kind,
+                            wake.get_str("error")
+                        ),
+                        vec![],
+                    );
+                }
             }
             let port = socks_port(state, outbound).unwrap_or(0);
             let (ip, ms, err) = curl_exit_ip(&[
@@ -1430,5 +2021,63 @@ mod tests {
             Some((2026, 12, 2, 0))
         );
         assert!(parse_version_tuple("no version here").is_none());
+    }
+
+    #[test]
+    fn builtin_extract_zip_and_targz_no_unzip() {
+        // Fixtures generated with python zipfile (deflate) / tarfile.
+        let dir = std::env::temp_dir().join(format!("ach-extract-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let zip = util::b64_decode("UEsDBBQAAAAIAApcnV3K0N+2IAAAAEAGAAAEAAAAeHJheXNz9HbVjQhyjNR18vRzDIp0G+WP8kf5o/xR/iifCD4AUEsDBBQAAAAIAApcnV3r3qHwFwAAAIgTAAAJAAAAZ2VvaXAuZGF07cExAQAAAMKgeOvfyBR+QAEAAAAAbwNQSwECFAMUAAAACAAKXJ1dytDftiAAAABABgAABAAAAAAAAAAAAAAAgAEAAAAAeHJheVBLAQIUAxQAAAAIAApcnV3r3qHwFwAAAIgTAAAJAAAAAAAAAAAAAACAAUIAAABnZW9pcC5kYXRQSwUGAAAAAAIAAgBpAAAAgAAAAAAA").unwrap();
+        let zp = dir.join("x.zip");
+        fs::write(&zp, &zip).unwrap();
+        let stage = dir.join("z");
+        fs::create_dir_all(&stage).unwrap();
+        extract_archive(&zp, "zip", &stage).unwrap();
+        assert_eq!(fs::read(stage.join("xray")).unwrap(), b"FAKE-XRAY-BINARY".repeat(100));
+        assert_eq!(fs::read(stage.join("geoip.dat")).unwrap().len(), 5000);
+
+        let tgz = util::b64_decode("H4sIAESaM2sC/+3NwQqCQBCA4XmUXmByF0Y7J6REUIcuXY0gBFNwE3z8lpIOXQUv/R8L87NzmFC3d712o/q1jy/Vpm6HUavHLbMkTEuZx0WZ2XtGv9NS+/bn35vzG1k5WcAQnlUfz8t/KraHnZ73xzI/XWiapmmapun5LQAAAAAAAAAAAACwkBfclxkUACgAAA==").unwrap();
+        let tp = dir.join("s.tar.gz");
+        fs::write(&tp, &tgz).unwrap();
+        let stage2 = dir.join("t");
+        fs::create_dir_all(&stage2).unwrap();
+        extract_archive(&tp, "tar.gz", &stage2).unwrap();
+        assert_eq!(
+            fs::read(stage2.join("sing-box-1.11.15-linux-amd64/sing-box")).unwrap(),
+            b"FAKE-SINGBOX".repeat(200)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_instance_ports_and_pins() {
+        let mut st = State::default();
+        for (id, kind) in [
+            ("tor", "tor"), ("tor-2", "tor"), ("psiphon", "psiphon"),
+            ("psiphon-2", "psiphon"), ("psiphon-3", "psiphon"),
+        ] {
+            st.outbounds.push(Outbound {
+                id: id.into(),
+                name: id.into(),
+                kind: kind.into(),
+                ..Default::default()
+            });
+        }
+        let ports: Vec<i64> = st
+            .outbounds
+            .iter()
+            .filter(|o| o.kind != "direct")
+            .map(|o| socks_port(&st, o).unwrap())
+            .collect();
+        assert_eq!(ports, vec![9050, 9051, 18081, 18082, 18083]);
+        let psi = helper_def("psiphon").unwrap();
+        assert!(psi.url.contains("5ef8dc79dc7cb19b0db998bbe6c595e856f49439"));
+        assert_eq!(psi.sha256_amd64.len(), 64);
+        let wg = helper_def("wireproxy-awg").unwrap();
+        assert_eq!(wg.version, "v1.0.18");
+        assert_eq!(wg.sha256_amd64.len(), 64);
+        assert_eq!(wg.sha256_arm64.len(), 64);
     }
 }

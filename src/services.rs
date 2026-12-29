@@ -205,7 +205,8 @@ pub fn start_wsfront(state: &State) -> Result<J, String> {
         .map_err(|e| format!("run xray check: {}", e))?;
     if !check.status.success() {
         return Err(format!(
-            "wsfront xray config check failed, not starting: {}",
+            "wsfront xray config check failed, not starting: {}{}",
+            String::from_utf8_lossy(&check.stdout).trim(),
             String::from_utf8_lossy(&check.stderr).trim()
         ));
     }
@@ -794,13 +795,22 @@ pub fn services_status(state: &State) -> J {
     for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
         list.push(mtproto_status(state, i));
     }
+    let mut ok = true;
     for ob in &state.outbounds {
         if helpers::is_helper_kind(&ob.kind) {
-            list.push(helpers::helper_instance_status(state, ob));
+            let entry = helpers::helper_instance_status(state, ob);
+            if entry.get_bool("needed") && !entry.get_str("error").is_empty() {
+                ok = false;
+            }
+            list.push(entry);
         }
     }
+    let front = wsfront_status(state);
+    if front.get_bool("needed") && !front.get_bool("running") {
+        ok = false;
+    }
     obj(vec![
-        ("ok", b(true)),
+        ("ok", b(ok)),
         ("services", arr(list)),
         ("cloudflared", cloudflared_status(state)),
         ("wsfront", wsfront_status(state)),

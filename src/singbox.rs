@@ -48,7 +48,7 @@
 //!   awg 19100+idx, openvpn 19200+idx, xray 19300+idx, where idx is the
 //!   outbound's index in state.outbounds (matching helpers::socks_port).
 //!   `extra.socks_port` overrides for those three kinds. tor is fixed at
-//!   127.0.0.1:9050, psiphon at 127.0.0.1:19081, matching helpers.
+//!   127.0.0.1:9050+n, psiphon at 127.0.0.1:18081+n, matching helpers.
 
 use crate::json::{arr, b, n, obj, s, J};
 use crate::model::{valid_front_domain, Inbound, Outbound, State, DEFAULT_FRONT_SNI};
@@ -58,7 +58,7 @@ use std::process::Command;
 
 pub const CLASH_API_PORT: u16 = 19090;
 pub const TOR_SOCKS_PORT: u16 = 9050;
-pub const PSIPHON_SOCKS_PORT: u16 = 19081;
+pub const PSIPHON_SOCKS_PORT: u16 = 18081;
 
 pub fn inbound_tag(id: &str) -> String {
     format!("in-{}", id)
@@ -279,25 +279,36 @@ pub fn key_path(inbound_id: &str) -> PathBuf {
 }
 
 /// Deterministic local SOCKS port for helper-backed outbounds.
+/// Must match helpers::socks_port exactly: tor 9050+n, psiphon
+/// 18081+n (n = same-kind index), awg/openvpn/xray base+overall idx,
+/// extra.socks_port overrides any kind.
 pub fn helper_socks_port(state: &State, outbound: &Outbound) -> Option<u16> {
     let base: u16 = match outbound.kind.as_str() {
         "awg" => 19100,
         "openvpn" => 19200,
         "xray" => 19300,
-        "tor" => return Some(TOR_SOCKS_PORT),
-        "psiphon" => return Some(PSIPHON_SOCKS_PORT),
+        "tor" => TOR_SOCKS_PORT,
+        "psiphon" => PSIPHON_SOCKS_PORT,
         _ => return None,
     };
     let override_port = outbound.extra.get_i64("socks_port");
     if override_port > 0 && override_port <= 65535 {
         return Some(override_port as u16);
     }
-    // Overall index in state.outbounds, matching helpers::socks_port.
-    let idx = state
-        .outbounds
-        .iter()
-        .position(|o| o.id == outbound.id)
-        .unwrap_or(0);
+    let idx = if matches!(outbound.kind.as_str(), "tor" | "psiphon") {
+        state
+            .outbounds
+            .iter()
+            .filter(|o| o.kind == outbound.kind)
+            .position(|o| o.id == outbound.id)
+            .unwrap_or(0)
+    } else {
+        state
+            .outbounds
+            .iter()
+            .position(|o| o.id == outbound.id)
+            .unwrap_or(0)
+    };
     if idx > 90 {
         return None;
     }
@@ -1415,7 +1426,7 @@ mod tests {
             .iter()
             .find(|o| o.get_str("tag") == "out-psiphon")
             .expect("psiphon socks");
-        assert_eq!(psiphon.get_i64("server_port"), 19081);
+        assert_eq!(psiphon.get_i64("server_port"), 18081);
 
         // Reality inbound carries users + keys; final is block.
         assert!(text.contains("\"private_key\":\"priv\""));

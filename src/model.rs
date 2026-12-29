@@ -1257,8 +1257,8 @@ impl State {
         let reserved = |port: u16| -> Option<&'static str> {
             match port {
                 22 => Some("ssh"),
-                9050 => Some("tor socks"),
-                19081 => Some("psiphon socks"),
+                9050..=9149 => Some("tor socks range"),
+                18081..=18180 => Some("psiphon socks range"),
                 19090 => Some("clash api"),
                 19100..=19399 => Some("helper socks range"),
                 _ => None,

@@ -1,4 +1,4 @@
-# Acheron API reference (v0.2.4)
+# Acheron API reference (v0.2.5)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -130,7 +130,7 @@ Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
   keeps its profile/exit IP, the next connection re-picks fastest.
   Adding profiles appends; it never overrides existing ones.
 - Helper kinds route through a local SOCKS port, deterministic by outbound
-  index: tor `9050`, psiphon `19081`, awg `19100+idx`, openvpn `19200+idx`,
+  index: tor `9050+n`, psiphon `18081+n` (n = same-kind index), awg `19100+idx`, openvpn `19200+idx`,
   xray `19300+idx` (`extra.socks_port` overrides awg/openvpn/xray).
 - `xray`: `extra.protocol` = `vless|vmess|trojan|shadowsocks|socks|http`
   (default vless); a local xray process exposes SOCKS for sing-box.
@@ -138,19 +138,19 @@ Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
   `[Socks5]` section appended if missing. AmneziaWG parameters in the config
   are preserved verbatim.
 - `openvpn`: see limitations — needs TUN/root in practice.
-- `psiphon`: `region` → `EgressRegion`;
-  `extra.propagation_channel_id` / `extra.sponsor_id` passed through.
+- `psiphon`: `region` → `EgressRegion`, full bootstrap config generated;
+  `extra.propagation_channel_id` / `extra.sponsor_id` override defaults.
+  `tor`: `region`/`extra.country` → `ExitNodes {cc}` + `StrictNodes`.
 - `activate <id>`: enables the outbound and attaches+selects it on every
   inbound (preserving each inbound's other attachments and routing_mode);
   users with their own attachment are untouched. Returns
   `{activated, inbounds:[ids], users:[ids]}`.
 - `sleep`/`wake`: stop/start the helper process (no-op note for non-helper
-  kinds). Tor idle-sleeps after 30 min, psiphon after 10 min (check runs in
-  `serve`/periodic calls; `last_used` is touched on start and test).
+  kinds). Attached helpers auto-start and never idle-sleep; unattached
+  tor idle-sleeps after 30 min, psiphon after 10 min.
 - `test <id>`: `{ok, exit_ip, latency_ms, error, profiles[]}`. Direct /
   socks / http / helper kinds probe `https://api.ipify.org` through the
-  proxy with curl; a stopped helper is an explicit error, not a silent
-  direct probe. WireGuard/WARP probe sing-box clash_api delay
+  proxy with curl; a stopped helper is woken by the test itself. WireGuard/WARP probe sing-box clash_api delay
   (`127.0.0.1:19090`), per-profile when tags exist; exit IP is not reported
   for WG.
 - `export`/`import`: outbound JSON (secrets only with `--secrets` on export;
@@ -295,9 +295,10 @@ releases via curl. SHA-256 is verified when configured
 (`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf` with
 `name=<hex>` lines); `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads.
 
-No pinned URL (install on PATH / into `$ACH_HOME/bin`, or set
-`ACH_HELPER_URL_<NAME>`): `wireproxy-awg`, `openvpn`, `tor`, `psiphon`,
-`dnstt-server`, `slipstream-server`, `vaydns`. Errors name the missing
+Pinned: psiphon (exact upstream commit + SHA-256, linux x86_64 only),
+wireproxy-awg v1.0.18 (+ published SHA-256s). No pinned URL (install on
+PATH / into `$ACH_HOME/bin`, or set `ACH_HELPER_URL_<NAME>`): `openvpn`,
+`tor`, `dnstt-server`, `slipstream-server`, `vaydns`. Errors name the missing
 binary, the expected path, and the env var — never a fake success.
 
 ### Update
@@ -337,7 +338,7 @@ stay server-side (never ship it to the browser).
   After a sandbox reboot: re-run `install.sh` (state preserved) or start
   `acheron serve` + `acheron api services nuclear-start`.
 - Bind the panel API to loopback; reach it via `ssh -L` or cloudflared.
-- Fixed local ports: clash_api `127.0.0.1:19090`, tor 9050, psiphon 19081,
+- Fixed local ports: clash_api `127.0.0.1:19090`, tor 9050+n, psiphon 18081+n,
   awg 19100+idx, openvpn 19200+idx, xray 19300+idx. Validation rejects
   inbound/DNS/engine port conflicts.
 - DNS tunnels need inbound UDP; OpenVPN needs TUN/root in practice; tor and
@@ -347,14 +348,13 @@ stay server-side (never ship it to the browser).
 
 - Checksums for pinned helpers are verified-if-configured, not shipped
   (we do not invent upstream hashes). `ACH_REQUIRE_CHECKSUM=1` enforces.
-- wireproxy-awg/openvpn/tor/psiphon/dnstt/slipstream/vaydns: no pinned
-  download URL (see Helpers). Lifecycle/config generation is real once the
-  binary exists.
+- openvpn/tor/dnstt/slipstream/vaydns: no pinned download URL (see
+  Helpers). Psiphon/wireproxy-awg are pinned with SHA-256.
 - OpenVPN outbound will usually fail in a no-root sandbox (TUN); the start
   error includes the log tail. `extra.openvpn_args` supported.
-- Psiphon may need valid `extra.propagation_channel_id`/`sponsor_id`.
-- Idle sleep is a periodic check, not traffic-triggered wake; wake is
-  explicit (`outbounds wake` / nuclear-start).
+- Psiphon ships public-client bootstrap defaults; `extra.propagation_channel_id`/`sponsor_id` override.
+- Attached helpers auto-start on sync/mutation/serve and never
+  idle-sleep; unattached tor/psiphon idle-sleep via periodic check.
 - WG test reports clash delay, not exit IP.
 - slipstream/vaydns key material: server defaults; only dnstt key
   generation is implemented.

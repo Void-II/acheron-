@@ -1,4 +1,4 @@
-# Acheron v0.2.4
+# Acheron v0.2.5
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -34,9 +34,11 @@ hosts where you have SSH + a few ports and nothing else. A separate panel
   docs.
 - **Cloudflared**: quick (`*.trycloudflare.com`) or token/named tunnel
   reverse proxy for WS inbounds — no Workers involved.
-- **Helpers**: pinned downloads (sing-box, xray, cloudflared) with optional
-  SHA-256 verification; tor/psiphon idle-sleep (30 min / 10 min) with
-  wake-on-demand.
+- **Helpers**: pinned downloads (sing-box, xray, cloudflared, psiphon,
+  wireproxy-awg) extracted with a built-in zip/tar.gz extractor (no
+  unzip/tar needed on bare sandboxes); attached tor/psiphon/awg helpers
+  auto-start on sync/serve and stay running, unattached tor/psiphon
+  idle-sleep (30 min / 10 min).
 - **Services**: pidfile supervision for sing-box, panel API, cloudflared,
   DNS tunnels and helpers; nuclear stop/start; detached self-update.
 
@@ -109,17 +111,17 @@ not — sync never claims verified when it is not.
   is plain HTTP (std-only, no TLS); the bearer token is the only auth, so
   never expose it raw on a public port.
 - Ports: panel API (default 12080), sing-box clash_api `127.0.0.1:19090`,
-  tor SOCKS 9050, psiphon SOCKS 19081, helper SOCKS 19100+/19200+/19300+
+  tor SOCKS 9050+n, psiphon SOCKS 18081+n (per instance), helper SOCKS 19100+/19200+/19300+
   (awg/openvpn/xray by outbound index), plus your inbound and DNS-tunnel
   ports. DNS tunnels need UDP reachability on their listen port (or a
   forwarder); many sandboxes only expose TCP — check before delegating NS.
 - RAM: sing-box + panel are small; tor/psiphon are the heavy helpers, which
-  is why they idle-sleep. Wake them with `acheron api outbounds wake <id>`.
+  is why unattached ones idle-sleep; attached ones stay running.
 - Terms: run this for your own devices. Sharing configs/sub links or running
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.2.4)
+## Honest stubs / limitations (v0.2.5)
 
 - Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
   and cloudflared (2026.12.2, with pinned per-arch SHA-256 from the
@@ -129,21 +131,23 @@ not — sync never claims verified when it is not.
   (`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf`;
   `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads). We do not ship
   invented checksums.
-- `wireproxy-awg`, `openvpn`, `tor`, `psiphon`, `dnstt-server`,
-  `slipstream-server`, `vaydns` have no stable official static-binary URL we
-  can pin: put the binary on `PATH` / in `$ACH_HOME/bin`, or set
-  `ACH_HELPER_URL_<NAME>`. The error message says exactly this.
+- `openvpn`, `tor`, `dnstt-server`, `slipstream-server`, `vaydns` have no
+  stable official static-binary URL we can pin: put the binary on `PATH` /
+  in `$ACH_HOME/bin`, or set `ACH_HELPER_URL_<NAME>`. Psiphon is pinned to
+  an exact upstream commit + SHA-256 (linux x86_64 only) and
+  wireproxy-awg to v1.0.18 + published SHA-256s.
 - OpenVPN outbound: config is written and the process is started, but
   OpenVPN normally needs TUN + root/CAP_NET_ADMIN and exposes no SOCKS proxy
   itself; in a no-root sandbox expect it to exit (the log tail is returned).
   `extra.openvpn_args` is appended for admins with a userspace setup.
-- Psiphon: config is generated (SOCKS port, region, data dir);
-  `extra.propagation_channel_id` / `extra.sponsor_id` are passed through if
-  set. Without valid embedded values the core may refuse to connect — check
-  `logs/helper-<id>.log`.
-- Idle sleep is a check function (`helpers::check_idle`), not a daemon:
-  `acheron serve` or a periodic CLI call must invoke it. Wake is explicit
-  (`outbounds wake`), not traffic-triggered.
+- Psiphon: full public-client bootstrap config is generated (SOCKS port,
+  `EgressRegion` from `region`, per-instance data dir);
+  `extra.propagation_channel_id` / `extra.sponsor_id` override the
+  public defaults. Tor exit country: `region`/`extra.country` (2-letter)
+  → `ExitNodes` + `StrictNodes`.
+- Idle sleep is a check function (`helpers::check_idle`), not a daemon,
+  and never sleeps an attached helper. Attached helpers auto-start on
+  sync/mutation/serve; `outbounds test` wakes a stopped helper itself.
 - WireGuard outbound test uses sing-box clash_api delay (per-profile when
   profile tags exist); it reports delay, not an exit IP.
 - Self-update and update check are zero-setup (default install.sh +
