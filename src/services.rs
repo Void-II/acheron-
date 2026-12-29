@@ -60,6 +60,7 @@ pub fn singbox_config_path() -> PathBuf {
 }
 
 pub fn start_singbox() -> Result<J, String> {
+    crate::state::load().validate()?;
     let bin = helpers::ensure_helper("sing-box")?;
     let cfg = singbox_config_path();
     if !cfg.is_file() {
@@ -167,13 +168,52 @@ fn clean_hostname(h: &str) -> String {
         .to_string()
 }
 
+/// Sync entry: if cloudflared is enabled, ensure the pinned binary
+/// (upgrading a managed older build) and restart a running tunnel
+/// that is still on the old binary. Disabled => status only, no
+/// download. Failures are named in the result, never hidden.
+pub fn sync_cloudflared(state: &State) -> J {
+    if !state.cloudflared.enabled {
+        return cloudflared_status(state);
+    }
+    match start_cloudflared(state) {
+        Ok(j) => j,
+        Err(e) => obj(vec![
+            ("ok", b(false)),
+            ("service", s("cloudflared")),
+            ("error", s(&e)),
+        ]),
+    }
+}
+
 pub fn start_cloudflared(state: &State) -> Result<J, String> {
     let cf = &state.cloudflared;
     if !cf.enabled {
         return Err("cloudflared is disabled in state; enable it first".into());
     }
-    // Already running: report status; do NOT truncate the log (that would
-    // lose the quick-tunnel URL) or spawn a second tunnel.
+    // Upgrade path: a running tunnel on an older-than-pin managed
+    // binary is stopped, re-downloaded via ensure_helper (named log
+    // lines in logs/cloudflared.log), then started on the new build.
+    // ensure_helper is a no-op probe when already current.
+    let was_running = helpers::is_running("cloudflared");
+    if was_running {
+        let before = helpers::find_helper("cloudflared")
+            .and_then(|p| helpers::binary_version("cloudflared", &p));
+        // Only the managed copy can be upgraded; if there is none, the
+        // running tunnel came from PATH and ensure would just download
+        // a second copy on every sync.
+        if util::home_dir().join("bin").join("cloudflared").is_file() {
+            let _ = helpers::ensure_helper("cloudflared");
+        }
+        let after = helpers::find_helper("cloudflared")
+            .and_then(|p| helpers::binary_version("cloudflared", &p));
+        if before.is_some() && after.is_some() && before != after {
+            let _ = stop_cloudflared();
+        }
+    }
+    // Already running (and current): report status; do NOT truncate
+    // the log (that would lose the quick-tunnel URL) or spawn a
+    // second tunnel.
     if helpers::is_running("cloudflared") {
         let mut st = cloudflared_status(state);
         if let J::Obj(pairs) = &mut st {
@@ -217,9 +257,23 @@ pub fn start_cloudflared(state: &State) -> Result<J, String> {
             )
         }
     };
-    // Truncate the log so a stale quick-tunnel URL is never reported as new.
+    // Truncate the log so a stale quick-tunnel URL is never reported as
+    // new, but keep our own named lines (e.g. cloudflared upgrade).
     let _ = fs::create_dir_all(util::home_dir().join("logs"));
-    let _ = fs::write(log_path("cloudflared"), "");
+    let keep: Vec<String> = fs::read_to_string(log_path("cloudflared"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("acheron:"))
+        .map(|l| l.to_string())
+        .collect();
+    let _ = fs::write(
+        log_path("cloudflared"),
+        if keep.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", keep.join("\n"))
+        },
+    );
     let pid = helpers::spawn_detached("cloudflared", &bin, &args, &envs)?;
     // Quick tunnels print their URL a few seconds in; poll briefly.
     let mut url = String::new();
@@ -306,6 +360,19 @@ pub fn cloudflared_status(state: &State) -> J {
         (
             "helper_present",
             b(helpers::find_helper("cloudflared").is_some()),
+        ),
+        (
+            "helper_version",
+            s(helpers::find_helper("cloudflared")
+                .and_then(|p| helpers::binary_version("cloudflared", &p))
+                .unwrap_or_default()
+                .as_str()),
+        ),
+        (
+            "helper_pinned_version",
+            s(helpers::helper_def("cloudflared")
+                .map(|d| d.version)
+                .unwrap_or("")),
         ),
     ])
 }
@@ -427,6 +494,9 @@ pub fn mtproto_status(state: &State, inbound: &Inbound) -> J {
 }
 
 pub fn start_mtproto(state: &State, inbound: &Inbound) -> Result<J, String> {
+    // Port collisions (another inbound, panel API, SSH) reject by name
+    // before mtg is downloaded or started.
+    state.validate()?;
     let key = mtproto_key(inbound);
     if inbound.mtproto_secret().is_empty() {
         return Err(format!(
@@ -479,6 +549,13 @@ pub fn stop_mtproto(inbound: &Inbound) -> Result<J, String> {
 /// on config change), disabled ones stop. Per-inbound results; one failure
 /// (e.g. mtg download) is reported by name and does not hide the rest.
 pub fn sync_mtproto(state: &State) -> J {
+    if let Err(e) = state.validate() {
+        return obj(vec![
+            ("ok", b(false)),
+            ("error", s(&e)),
+            ("mtproto", arr(vec![])),
+        ]);
+    }
     let mut results = Vec::new();
     let mut ok = true;
     for i in state.inbounds.iter().filter(|i| i.is_mtproto()) {
@@ -726,7 +803,7 @@ pub fn release_url() -> String {
     env_or_default("ACH_RELEASE_URL", DEFAULT_RELEASE_URL)
 }
 
-/// "0.2.0" -> (0,2,0); leading v and suffixes tolerated.
+/// "0.2.1" -> (0,2,0); leading v and suffixes tolerated.
 pub fn version_tuple(v: &str) -> (i64, i64, i64) {
     let v = v.trim().trim_start_matches('v');
     let mut parts = v.split(|c: char| c == '.' || c == '-' || c == '+');

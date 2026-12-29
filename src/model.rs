@@ -63,6 +63,38 @@ pub fn mtproto_secret_rand(secret: &str) -> Option<&str> {
     }
 }
 
+/// Per-outbound variant credential for a user: a UUID derived from the
+/// user's uuid + the outbound id (SHA-256, version/variant bits set).
+/// Each attached outbound gets a distinct credential, so sing-box can
+/// route by `auth_user` to exactly that outbound; the same derivation is
+/// used in sub links and in the generated inbound user list, so they
+/// always agree. Rotating the user uuid rotates every variant; renaming
+/// an outbound (id unchanged) keeps its credential.
+pub fn variant_credential(user: &User, outbound: &Outbound) -> String {
+    let seed = format!(
+        "acheron-variant-v1\0{}\0{}",
+        user.uuid.trim().to_lowercase(),
+        outbound.id
+    );
+    let hash = util::sha256(seed.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hash[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50; // version 5 style
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+        b[13], b[14], b[15]
+    )
+}
+
+/// sing-box `auth_user` name for a (user, outbound) variant. Ids are
+/// unique slugs, so this is unambiguous and ASCII even when display
+/// names carry emoji.
+pub fn variant_auth_name(user: &User, outbound: &Outbound) -> String {
+    format!("{}#{}", user.id, outbound.id)
+}
+
 pub const OUTBOUND_KINDS: &[&str] = &[
     "direct", "socks", "http", "wireguard", "awg", "openvpn", "xray", "tor", "psiphon", "warp",
 ];
@@ -645,6 +677,10 @@ pub struct State {
     pub cloudflared: Cloudflared,
     pub api_token: String,
     pub engine_port: u16,
+    /// SSH listen port if known (0 = unknown); inbound ports must not
+    /// collide with it. Also read from ACH_SSH_PORT / SSH_PORT /
+    /// SSH_CONNECTION at validate time.
+    pub ssh_port: u16,
     pub public_host: String,
     pub sandbox: bool,
 }
@@ -680,6 +716,7 @@ impl State {
             cloudflared: Cloudflared::default(),
             api_token: String::new(),
             engine_port: 0,
+            ssh_port: 0,
             public_host: String::new(),
             sandbox: false,
         }
@@ -705,6 +742,7 @@ impl State {
             ("cloudflared", self.cloudflared.to_json()),
             ("api_token", s(&self.api_token)),
             ("engine_port", n(self.engine_port as i64)),
+            ("ssh_port", n(self.ssh_port as i64)),
             ("public_host", s(&self.public_host)),
             ("sandbox", b(self.sandbox)),
         ])
@@ -738,6 +776,7 @@ impl State {
                 .unwrap_or_default(),
             api_token: j.get_str("api_token").to_string(),
             engine_port: j.get_i64("engine_port").clamp(0, 65535) as u16,
+            ssh_port: j.get_i64("ssh_port").clamp(0, 65535) as u16,
             public_host: j.get_str("public_host").to_string(),
             sandbox: j.get_bool("sandbox"),
         }
@@ -783,6 +822,29 @@ impl State {
         self.find_group("default").or_else(|| self.groups.first())
     }
 
+    /// Effective outbound group for a (user, inbound) pair: the user's
+    /// attached group wins, then the inbound's, then the default group.
+    pub fn effective_group(&self, user: &User, inbound: &Inbound) -> Option<&Group> {
+        self.find_group(&user.outbound_group)
+            .or_else(|| self.find_group(&inbound.outbound_group))
+            .or_else(|| self.default_group())
+    }
+
+    /// Enabled member outbounds of a group, resolved and de-duplicated,
+    /// in member order. Disabled/missing members are excluded, so a
+    /// variant for them is never generated (fail-closed).
+    pub fn group_members<'a>(&'a self, group: &Group) -> Vec<&'a Outbound> {
+        let mut out: Vec<&Outbound> = Vec::new();
+        for m in &group.members {
+            if let Some(o) = self.find_outbound(m) {
+                if o.enabled && !out.iter().any(|x| x.id == o.id) {
+                    out.push(o);
+                }
+            }
+        }
+        out
+    }
+
     /// Self-heal Reality SNI and MTProto domain/secret in place.
     /// Reality: empty/IP/localhost/own-hostname SNI becomes
     /// DEFAULT_FRONT_SNI. MTProto: empty/IP/localhost domain becomes the
@@ -822,7 +884,61 @@ impl State {
         }
     }
 
+    /// Ports owned outside the inbound list that inbounds/DNS tunnels
+    /// must not collide with: panel API (state engine_port, ACH_PORT env,
+    /// etc/install.env), SSH (state ssh_port, ACH_SSH_PORT / SSH_PORT env,
+    /// SSH_CONNECTION's server port). Each entry is (port, owner label).
+    pub fn known_reserved_ports(&self) -> Vec<(u16, String)> {
+        let mut out: Vec<(u16, String)> = Vec::new();
+        let push = |port: i64, label: &str, out: &mut Vec<(u16, String)>| {
+            if (1..=65535).contains(&port) && !out.iter().any(|(p, _)| *p == port as u16) {
+                out.push((port as u16, label.to_string()));
+            }
+        };
+        push(self.engine_port as i64, "panel API port", &mut out);
+        push(self.ssh_port as i64, "SSH port", &mut out);
+        if let Ok(v) = std::env::var("ACH_PORT") {
+            push(v.trim().parse().unwrap_or(0), "panel API port (ACH_PORT)", &mut out);
+        }
+        for key in ["ACH_SSH_PORT", "SSH_PORT"] {
+            if let Ok(v) = std::env::var(key) {
+                push(v.trim().parse().unwrap_or(0), "SSH port", &mut out);
+            }
+        }
+        if let Ok(v) = std::env::var("SSH_CONNECTION") {
+            // "client_ip client_port server_ip server_port"
+            if let Some(p) = v.split_whitespace().nth(3) {
+                push(p.parse().unwrap_or(0), "SSH port", &mut out);
+            }
+        }
+        // install.sh persists ACH_PORT (and ACH_SSH_PORT if set) here;
+        // the panel runs the CLI over SSH without those env vars.
+        let env_file = util::home_dir().join("etc").join("install.env");
+        if let Ok(text) = std::fs::read_to_string(&env_file) {
+            for line in text.lines() {
+                let line = line.trim().trim_start_matches("export ").trim();
+                if let Some((k, v)) = line.split_once('=') {
+                    let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
+                    match k.trim() {
+                        "ACH_PORT" => {
+                            push(v.parse().unwrap_or(0), "panel API port", &mut out)
+                        }
+                        "ACH_SSH_PORT" => push(v.parse().unwrap_or(0), "SSH port", &mut out),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_reserved(&self.known_reserved_ports())
+    }
+
+    /// validate() with an explicit reserved-port list (tests pass their
+    /// own so env/install.env of the test host cannot leak in).
+    pub fn validate_with_reserved(&self, reserved_ports: &[(u16, String)]) -> Result<(), String> {
         fn check_collection(
             label: &str,
             items: Vec<(&str, &str)>, // (id, name)
@@ -888,9 +1004,13 @@ impl State {
             }
         }
 
-        // Ports: inbound ports unique and clear of reserved/engine/ssh ports.
-        // Reserved: 22 (ssh), 9050 (tor), 19081 (psiphon), 19090 (clash api),
-        // 19100..=19399 (helper socks: awg/openvpn/xray).
+        // Ports: every inbound (any protocol, enabled or not — one
+        // allocated port, one owner, TCP or UDP) and every DNS tunnel
+        // must own a unique port, clear of reserved helper ports, the
+        // panel API port and the SSH port when known. Checked on every
+        // create/edit/enable (api finish) and on sync, before anything
+        // is started, so a collision is a named error, never a sidecar
+        // silently failing to bind (the MTProto-on-Reality-port bug).
         let reserved = |port: u16| -> Option<&'static str> {
             match port {
                 22 => Some("ssh"),
@@ -901,6 +1021,27 @@ impl State {
                 _ => None,
             }
         };
+        let check_port = |owner: &str, port: u16, ports: &[(u16, String)]| -> Result<(), String> {
+            if let Some(what) = reserved(port) {
+                return Err(format!(
+                    "port conflict: {} port {} collides with reserved {} port",
+                    owner, port, what
+                ));
+            }
+            if let Some((_, label)) = reserved_ports.iter().find(|(p, _)| *p == port) {
+                return Err(format!(
+                    "port conflict: {} port {} collides with {} {}",
+                    owner, port, label, port
+                ));
+            }
+            if let Some((_, other)) = ports.iter().find(|(p, _)| *p == port) {
+                return Err(format!(
+                    "port conflict: {} port {} collides with {}",
+                    owner, port, other
+                ));
+            }
+            Ok(())
+        };
         let mut ports: Vec<(u16, String)> = Vec::new();
         for i in &self.inbounds {
             if !PROTOCOLS.contains(&i.protocol.as_str()) {
@@ -909,25 +1050,9 @@ impl State {
             if i.port == 0 {
                 return Err(format!("inbound '{}' has no port", i.name));
             }
-            if let Some(what) = reserved(i.port) {
-                return Err(format!(
-                    "inbound '{}' port {} conflicts with reserved {} port",
-                    i.name, i.port, what
-                ));
-            }
-            if self.engine_port > 0 && i.port == self.engine_port {
-                return Err(format!(
-                    "inbound '{}' port {} conflicts with engine port",
-                    i.name, i.port
-                ));
-            }
-            if let Some((_, other)) = ports.iter().find(|(p, _)| *p == i.port) {
-                return Err(format!(
-                    "port {} conflict between inbounds '{}' and '{}'",
-                    i.port, other, i.name
-                ));
-            }
-            ports.push((i.port, i.name.clone()));
+            let owner = format!("inbound '{}' ({})", i.name, i.protocol);
+            check_port(&owner, i.port, &ports)?;
+            ports.push((i.port, owner));
             if !i.outbound_group.is_empty() && self.find_group(&i.outbound_group).is_none() {
                 return Err(format!(
                     "inbound '{}' references unknown outbound group '{}'",
@@ -942,13 +1067,9 @@ impl State {
             if d.listen_port == 0 {
                 return Err(format!("dns tunnel '{}' has no listen port", d.name));
             }
-            if let Some((_, other)) = ports.iter().find(|(p, _)| *p == d.listen_port) {
-                return Err(format!(
-                    "port {} conflict between '{}' and dns tunnel '{}'",
-                    d.listen_port, other, d.name
-                ));
-            }
-            ports.push((d.listen_port, d.name.clone()));
+            let owner = format!("dns tunnel '{}' ({})", d.name, d.kind);
+            check_port(&owner, d.listen_port, &ports)?;
+            ports.push((d.listen_port, owner));
         }
 
         for o in &self.outbounds {
@@ -1031,7 +1152,31 @@ mod tests {
 
         st.inbounds = vec![inbound("a", 8443)];
         st.engine_port = 8443;
-        assert!(st.validate().unwrap_err().contains("engine"));
+        let err = st
+            .validate_with_reserved(&[(8443, "panel API port".to_string())])
+            .unwrap_err();
+        assert!(err.contains("panel API"), "{}", err);
+
+        // MTProto colliding with a WS inbound, panel API and SSH ports.
+        let mut mt = inbound("tg", 25571);
+        mt.protocol = "mtproto".to_string();
+        st.engine_port = 0;
+        st.inbounds = vec![inbound("ws", 25571), mt];
+        let err = st.validate_with_reserved(&[]).unwrap_err();
+        assert!(err.contains("port conflict") && err.contains("25571"), "{}", err);
+        assert!(err.contains("mtproto") && err.contains("ws"), "{}", err);
+
+        st.inbounds = vec![inbound("ws", 2053)];
+        let err = st
+            .validate_with_reserved(&[(2053, "panel API port".to_string())])
+            .unwrap_err();
+        assert!(err.contains("panel API port 2053"), "{}", err);
+
+        st.inbounds = vec![inbound("ws", 25291)];
+        let err = st
+            .validate_with_reserved(&[(25291, "SSH port".to_string())])
+            .unwrap_err();
+        assert!(err.contains("SSH port 25291"), "{}", err);
 
         st.engine_port = 0;
         st.groups[0].members = vec!["missing".to_string()];
@@ -1040,6 +1185,29 @@ mod tests {
         st.groups[0].members = vec!["direct".to_string()];
         st.groups[0].strategy = "bogus".to_string();
         assert!(st.validate().unwrap_err().contains("strategy"));
+    }
+
+    #[test]
+    fn variant_credentials_distinct_and_stable() {
+        let user = User {
+            id: "u1".to_string(),
+            name: "Mahdi".to_string(),
+            uuid: "11111111-2222-4333-8444-555555555555".to_string(),
+            ..User::default()
+        };
+        let direct = Outbound { id: "direct".into(), name: "Direct".into(), ..Outbound::default() };
+        let socks = Outbound { id: "s1".into(), name: "Socks".into(), ..Outbound::default() };
+        let a = variant_credential(&user, &direct);
+        let b = variant_credential(&user, &socks);
+        assert_ne!(a, b);
+        assert_ne!(a, user.uuid);
+        assert_eq!(a, variant_credential(&user, &direct)); // stable
+        assert_eq!(a.len(), 36);
+        assert_eq!(&a[14..15], "5");
+        // Renaming the outbound keeps the credential (id-based).
+        let renamed = Outbound { name: "Renamed".into(), ..direct.clone() };
+        assert_eq!(a, variant_credential(&user, &renamed));
+        assert_eq!(variant_auth_name(&user, &socks), "u1#s1");
     }
 
     #[test]

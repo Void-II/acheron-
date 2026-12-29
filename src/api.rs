@@ -198,6 +198,9 @@ fn finish(st: &State, mut result: J) -> R {
     // failures (e.g. mtg download) are named in `mtproto`, not hidden.
     let healed = state::load();
     set(&mut result, "mtproto", services::sync_mtproto(&healed));
+    // Enabled cloudflared: upgrade an older-than-pin managed binary
+    // (and restart the tunnel on it) as part of every sync.
+    set(&mut result, "cloudflared", services::sync_cloudflared(&healed));
     Ok(result)
 }
 fn save_only(st: &State) -> Result<(), ApiErr> {
@@ -284,6 +287,7 @@ fn settings_json(st: &State) -> J {
         ("format", s(&st.settings.format)),
         ("public_host", s(&st.public_host)),
         ("engine_port", n(st.engine_port as i64)),
+        ("ssh_port", n(st.ssh_port as i64)),
     ])
 }
 
@@ -378,7 +382,62 @@ fn apply_group(outbounds: &[Outbound], g: &mut Group, p: &J) {
     if let Some(m) = str_list(p, "members") {
         g.members = m.iter().map(|v| resolve_outbound(outbounds, v)).collect();
     }
+    // Append/remove semantics for attach UIs that send deltas.
+    if let Some(m) = str_list(p, "add_members") {
+        for v in m.iter().map(|v| resolve_outbound(outbounds, v)) {
+            if !g.members.contains(&v) { g.members.push(v); }
+        }
+    }
+    if let Some(m) = str_list(p, "remove_members") {
+        let drop: Vec<String> = m.iter().map(|v| resolve_outbound(outbounds, v)).collect();
+        g.members.retain(|x| !drop.contains(x));
+        if drop.contains(&g.selected) {
+            g.selected = g.members.first().cloned().unwrap_or_default();
+        }
+    }
     if let Some(v) = pstr_any(p, &["selected"]) { g.selected = resolve_outbound(outbounds, &v); }
+}
+
+/// Direct outbound attach on a user payload (`outbounds` /
+/// `outbound_ids` / `attached_outbounds` / `members`): persist as the
+/// members of a dedicated per-user group `user-<id>` and point the
+/// user at it. Never mutates a shared group (that would change every
+/// other user's sub). Unknown outbounds are a named error.
+fn attach_user_outbounds(st: &mut State, user_id: &str, p: &J) -> Result<(), ApiErr> {
+    let list = ["outbounds", "outbound_ids", "attached_outbounds", "members"]
+        .iter()
+        .find_map(|k| str_list(p, k));
+    let Some(list) = list else { return Ok(()) };
+    let mut members: Vec<String> = Vec::new();
+    for v in &list {
+        match find_idx(&st.outbounds, v, |o| &o.id, |o| &o.name) {
+            Some(i) => {
+                let id = st.outbounds[i].id.clone();
+                if !members.contains(&id) { members.push(id); }
+            }
+            None => return Err(ApiErr::not_found("outbound", v)),
+        }
+    }
+    let gid = format!("user-{}", user_id);
+    match find_idx(&st.groups, &gid, |g| &g.id, |g| &g.name) {
+        Some(gi) => {
+            st.groups[gi].members = members.clone();
+            if !members.contains(&st.groups[gi].selected) {
+                st.groups[gi].selected = members.first().cloned().unwrap_or_default();
+            }
+        }
+        None => st.groups.push(Group {
+            id: gid.clone(),
+            name: gid.clone(),
+            strategy: "selector".to_string(),
+            selected: members.first().cloned().unwrap_or_default(),
+            members,
+        }),
+    }
+    if let Some(u) = st.users.iter_mut().find(|u| u.id == user_id) {
+        u.outbound_group = gid;
+    }
+    Ok(())
 }
 fn apply_dns(d: &mut DnsTunnel, p: &J) {
     if let Some(v) = pstr_any(p, &["name"]) { d.name = v; }
@@ -417,9 +476,20 @@ pub fn dispatch(words: &[String], p: &J) -> R {
         ["status"] => cmd_status(),
         ["sync"] => {
             let st = state::load();
+            // Port conflicts etc. reject the whole sync by name before
+            // any sidecar (MTProto/cloudflared) is started.
+            if let Err(e) = st.validate() {
+                return Ok(obj(vec![
+                    ("ok", b(false)),
+                    ("error", s(&e)),
+                    ("code", s("validation")),
+                    ("sync", singbox::sync(&st)),
+                ]));
+            }
             let mut r = ok(vec![
                 ("sync", singbox::sync(&st)),
                 ("mtproto", services::sync_mtproto(&state::load())),
+                ("cloudflared", services::sync_cloudflared(&state::load())),
             ]);
             if p.get_bool("show_config") || p.get_bool("show-config") {
                 set(&mut r, "config", singbox::generate(&st));
@@ -500,6 +570,7 @@ fn cmd_status() -> R {
         ])),
         ("public_host", s(&st.public_host)),
         ("engine_port", n(st.engine_port as i64)),
+        ("ssh_port", n(st.ssh_port as i64)),
         ("services", services::status(&st)),
         ("helpers", helpers::helper_status()),
         ("cloudflared", services::cloudflared_status(&st)),
@@ -511,13 +582,13 @@ fn cmd_status() -> R {
 
 fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
     let mut st = state::load();
-    let view = |u: &User| if secrets { user_full(u) } else { state::user_public(u) };
+    let view = |st: &State, u: &User| if secrets { user_full(u) } else { state::user_public(st, u) };
     match sub {
         "list" => Ok(ok(vec![("users",
-            arr(st.users.iter().map(view).collect()))])),
+            arr(st.users.iter().map(|u| view(&st, u)).collect()))])),
         "get" => {
             let i = user_idx(&st, &req_key(p, "user")?)?;
-            Ok(ok(vec![("user", view(&st.users[i]))]))
+            Ok(ok(vec![("user", view(&st, &st.users[i]))]))
         }
         "add" | "create" => {
             let src = unwrap_payload(p, "user");
@@ -533,8 +604,10 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
                 created: util::now_unix(),
             };
             apply_user(&st.groups, &mut u, src);
-            let out = view(&u);
+            let uid = u.id.clone();
             st.users.push(u);
+            attach_user_outbounds(&mut st, &uid, src)?;
+            let out = view(&st, st.users.last().unwrap());
             finish(&st, ok(vec![("user", out)]))
         }
         "edit" => {
@@ -545,7 +618,9 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
                 st.users[i].sub_token = util::rand_hex(16);
             }
             if p.get_bool("rotate_uuid") { st.users[i].uuid = util::uuid4(); }
-            let out = view(&st.users[i]);
+            let uid = st.users[i].id.clone();
+            attach_user_outbounds(&mut st, &uid, &src)?;
+            let out = view(&st, &st.users[i]);
             finish(&st, ok(vec![("user", out)]))
         }
         "remove" | "delete" => {
@@ -871,6 +946,9 @@ fn cmd_sub_settings(sub: &str, p: &J) -> R {
             if let Some(v) = pstr_any(src, &["public_host"]) { st.public_host = v; }
             if let Some(v) = pi64_any(src, &["engine_port"]) {
                 st.engine_port = v as _;
+            }
+            if let Some(v) = pi64_any(src, &["ssh_port"]) {
+                st.ssh_port = v as _;
             }
             st.heal_inbounds();
             let out = settings_json(&st);
@@ -1249,7 +1327,7 @@ fn print_human(argv: &[String], j: &J) {
 }
 
 pub const HELP: &str = "\
-acheron 0.2.0 — CLI/API-only server panel (sing-box core)
+acheron 0.2.1 — CLI/API-only server panel (sing-box core)
 
 Usage:
   acheron <cmd> [args] [--flags]        human output
@@ -1261,6 +1339,8 @@ Commands:
   users list|get|add|edit|remove [id-or-name] [--name N] [--expiry-unix T]
         [--traffic-limit-bytes N] [--outbound-group G] [--enabled true|false]
         [--rotate-token] [--rotate-uuid] [--secrets]
+        attach outbounds: --json '{\"outbounds\":[\"direct\",\"socks1\"]}'
+        (dedicated user-<id> group; sub gets one config per member)
   inbounds list|get|create|edit|remove|enable|disable [id]
         [--name N] [--protocol P] [--port N] [--sni S] [--path /ws]
         [--service-name S] [--host H] [--outbound-group G]

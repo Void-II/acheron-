@@ -1,4 +1,4 @@
-# Acheron v0.2.0
+# Acheron v0.2.1
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -112,10 +112,13 @@ not — sync never claims verified when it is not.
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.2.0)
+## Honest stubs / limitations (v0.2.1)
 
 - Helper downloads are version-pinned for sing-box (1.11.15), xray (25.3.6)
-  and cloudflared (2025.5.0). SHA-256 is verified **when configured**
+  and cloudflared (2026.12.2, with pinned per-arch SHA-256 from the
+  upstream release notes; a managed cloudflared older than the pin is
+  re-downloaded on sync/ensure and the tunnel restarted on it).
+  SHA-256 is also verified **when configured** for other helpers
   (`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf`;
   `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads). We do not ship
   invented checksums.

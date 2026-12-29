@@ -16,12 +16,27 @@
 //!   `render(..., cf)` uses the passed hostname, and `None` also falls
 //!   back to services::cloudflared_hostname(state). Use `user_links_cf` with an
 //!   explicit Option when "no CF variant" must be forced via render_cf.
+//! - One config per attached outbound: for each enabled inbound, one
+//!   variant per enabled member of the user's effective outbound group
+//!   (user group, else inbound group, else default), named
+//!   "inbound · outbound" (a remark template with {outbound} renders
+//!   that member; a template without it gets " · outbound" appended
+//!   when there are several members). Each variant carries a distinct
+//!   derived credential (model::variant_credential) that sing-box
+//!   routes by auth_user to exactly that outbound — fail-closed, never
+//!   the group selector. CF variants are generated per member too.
+//!   MTProto has no per-user accounts/outbound routing, so it stays a
+//!   single tg:// link. A group with no enabled members yields no
+//!   variant for that inbound (fail-closed).
 //! - Gating (enabled / sub_enabled / expiry / traffic) is the caller's
 //!   job via `check()`; link building itself is unconditional so the panel
 //!   can export links for any user.
 
 use crate::json::{arr, b, n, obj, s, J};
-use crate::model::{valid_front_domain, Inbound, State, User, DEFAULT_FRONT_SNI};
+use crate::model::{
+    valid_front_domain, variant_credential, Inbound, Outbound, State, User,
+    DEFAULT_FRONT_SNI,
+};
 use crate::singbox::fingerprint_colon;
 use crate::util;
 
@@ -69,42 +84,36 @@ fn link_sni(state: &State, inbound: &Inbound, host: &str) -> String {
     }
 }
 
-/// Display name of the outbound a user would exit through on this inbound:
-/// the effective group's selected member, else the group name.
-fn outbound_display(state: &State, user: &User, inbound: &Inbound) -> String {
-    let group = state
-        .find_group(&user.outbound_group)
-        .or_else(|| state.find_group(&inbound.outbound_group))
-        .or_else(|| state.default_group());
-    match group {
-        Some(g) => {
-            if let Some(o) = state.find_outbound(&g.selected) {
-                o.name.clone()
-            } else if let Some(first) = g.members.first().and_then(|m| state.find_outbound(m)) {
-                if g.strategy == "selector" {
-                    first.name.clone()
-                } else {
-                    g.name.clone()
-                }
-            } else {
-                g.name.clone()
-            }
-        }
-        None => "Direct".to_string(),
-    }
-}
-
-fn remark_for(state: &State, user: &User, inbound: &Inbound) -> String {
+/// Remark for one variant. Empty template: "inbound · outbound".
+/// Template with {outbound}: rendered with this member's name.
+/// Template without {outbound}: rendered, plus " · outbound" appended
+/// when several members would otherwise share one remark.
+fn remark_for(
+    state: &State,
+    user: &User,
+    inbound: &Inbound,
+    outbound: Option<&Outbound>,
+    variant_count: usize,
+) -> String {
+    let outbound_name = outbound.map(|o| o.name.as_str()).unwrap_or("Direct");
     let template = state.settings.remark_template.trim();
     if template.is_empty() {
-        return inbound.name.clone();
+        return match outbound {
+            Some(_) => format!("{} · {}", inbound.name, outbound_name),
+            None => inbound.name.clone(),
+        };
     }
     let remark = template
         .replace("{user}", &user.name)
-        .replace("{outbound}", &outbound_display(state, user, inbound))
+        .replace("{outbound}", outbound_name)
         .replace("{inbound}", &inbound.name);
-    if remark.trim().is_empty() {
+    let remark = if remark.trim().is_empty() {
         inbound.name.clone()
+    } else {
+        remark
+    };
+    if outbound.is_some() && variant_count > 1 && !template.contains("{outbound}") {
+        format!("{} · {}", remark, outbound_name)
     } else {
         remark
     }
@@ -135,9 +144,23 @@ fn yaml_str(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// One link for one inbound. `cf_host` set => Cloudflare variant
-/// (ws inbounds only, host:443, valid CF cert, no pinning).
-fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&str>) -> Link {
+/// One link for one inbound + one attached outbound variant.
+/// `cf_host` set => Cloudflare variant (ws inbounds only, host:443,
+/// valid CF cert, no pcs/pin and no allowInsecure anywhere).
+fn build_link(
+    state: &State,
+    user: &User,
+    inbound: &Inbound,
+    cf_host: Option<&str>,
+    outbound: Option<&Outbound>,
+    variant_count: usize,
+) -> Link {
+    // Distinct derived credential per outbound (see model); the raw
+    // user uuid is only used when there is no group at all (legacy).
+    let cred = match outbound {
+        Some(o) => variant_credential(user, o),
+        None => user.uuid.clone(),
+    };
     let is_cf = cf_host.is_some();
     let host = cf_host
         .map(|h| h.to_string())
@@ -148,15 +171,17 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
     } else {
         link_sni(state, inbound, &host)
     };
+    let base_remark = remark_for(state, user, inbound, outbound, variant_count);
     let remark = if is_cf {
-        format!("{} · CF", remark_for(state, user, inbound))
+        format!("{} · CF", base_remark)
     } else {
-        remark_for(state, user, inbound)
+        base_remark
     };
-    let tag = if is_cf {
-        format!("in-{}-cf", inbound.id)
-    } else {
-        format!("in-{}", inbound.id)
+    let tag = match (outbound, is_cf) {
+        (Some(o), true) => format!("in-{}-{}-cf", inbound.id, o.id),
+        (Some(o), false) => format!("in-{}-{}", inbound.id, o.id),
+        (None, true) => format!("in-{}-cf", inbound.id),
+        (None, false) => format!("in-{}", inbound.id),
     };
     let fingerprint = if state.settings.fingerprint.is_empty() {
         "chrome".to_string()
@@ -215,7 +240,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
             };
             let url = format!(
                 "vless://{}@{}:{}{}#{}",
-                user.uuid,
+                cred,
                 h,
                 port,
                 query(&[
@@ -252,7 +277,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("uuid", s(&user.uuid)),
+                ("uuid", s(&cred)),
                 ("tls", obj(tls_pairs)),
             ];
             if !flow.is_empty() {
@@ -263,7 +288,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
                 yaml_str(&flow),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
@@ -289,7 +314,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
             pairs.push(("fp", fingerprint.clone()));
             pairs.push(("pcs", pin.clone()));
             pairs.push(("encryption", "none".to_string()));
-            let url = format!("vless://{}@{}:{}{}#{}", user.uuid, h, port, query(&pairs), frag);
+            let url = format!("vless://{}@{}:{}{}#{}", cred, h, port, query(&pairs), frag);
             let transport = if is_ws {
                 ws_transport()
             } else {
@@ -300,7 +325,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("uuid", s(&user.uuid)),
+                ("uuid", s(&cred)),
                 ("tls", tls_json(None)),
                 ("transport", transport),
             ]);
@@ -309,7 +334,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
                 "false",
@@ -333,12 +358,12 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
         }
         "vmess-ws" | "vmess-tcp" => {
             let is_ws = inbound.protocol == "vmess-ws";
-            let vmess = obj(vec![
+            let mut vmess_pairs: Vec<(&str, J)> = vec![
                 ("v", s("2")),
                 ("ps", s(&remark)),
                 ("add", s(&host)),
                 ("port", s(&port.to_string())),
-                ("id", s(&user.uuid)),
+                ("id", s(&cred)),
                 ("aid", s("0")),
                 ("scy", s("auto")),
                 ("net", s(if is_ws { "ws" } else { "tcp" })),
@@ -348,15 +373,18 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tls", s(if is_ws { "tls" } else { "" })),
                 ("sni", s(if is_ws { &sni } else { "" })),
                 ("fp", s(&fingerprint)),
-                ("pinSHA256", s(&pin)),
-            ]);
+            ];
+            if !pin.is_empty() {
+                vmess_pairs.push(("pinSHA256", s(&pin)));
+            }
+            let vmess = obj(vmess_pairs);
             let url = format!("vmess://{}", util::b64_encode(vmess.stringify().as_bytes()));
             let mut sb: Vec<(&str, J)> = vec![
                 ("type", s("vmess")),
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("uuid", s(&user.uuid)),
+                ("uuid", s(&cred)),
                 ("security", s("auto")),
                 ("alter_id", n(0)),
             ];
@@ -369,7 +397,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
                 if is_ws { "true" } else { "false" },
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
@@ -390,7 +418,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
         "trojan" => {
             let url = format!(
                 "trojan://{}@{}:{}{}#{}",
-                util::pct_encode_query(&user.uuid),
+                util::pct_encode_query(&cred),
                 h,
                 port,
                 query(&[
@@ -407,7 +435,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("password", s(&user.uuid)),
+                ("password", s(&cred)),
                 ("tls", tls_json(None)),
             ]);
             let mut clash = format!(
@@ -415,7 +443,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
                 "false",
@@ -430,7 +458,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 let m = inbound.extra.get_str("method");
                 if m.is_empty() { "aes-256-gcm" } else { m }
             };
-            let userinfo = util::b64_encode(format!("{}:{}", method, user.uuid).as_bytes());
+            let userinfo = util::b64_encode(format!("{}:{}", method, cred).as_bytes());
             let url = format!("ss://{}@{}:{}#{}", userinfo, h, port, frag);
             let sb = obj(vec![
                 ("type", s("shadowsocks")),
@@ -438,7 +466,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
                 ("method", s(method)),
-                ("password", s(&user.uuid)),
+                ("password", s(&cred)),
             ]);
             let clash = format!(
                 "- name: {}\n  type: ss\n  server: {}\n  port: {}\n  cipher: {}\n  password: {}\n  udp: true\n",
@@ -446,14 +474,14 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&host),
                 port,
                 yaml_str(method),
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
             );
             (url, sb, clash)
         }
         "anytls" => {
             let url = format!(
                 "anytls://{}@{}:{}{}#{}",
-                util::pct_encode_query(&user.uuid),
+                util::pct_encode_query(&cred),
                 h,
                 port,
                 query(&[
@@ -467,7 +495,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("password", s(&user.uuid)),
+                ("password", s(&cred)),
                 ("tls", tls_json(None)),
             ]);
             let mut clash = format!(
@@ -475,7 +503,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
                 yaml_str(&sni),
                 yaml_str(&fingerprint),
                 "false",
@@ -489,7 +517,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
             let obfs = inbound.extra.get_str("obfs_password").to_string();
             let url = format!(
                 "hysteria2://{}@{}:{}{}#{}",
-                util::pct_encode_query(&user.uuid),
+                util::pct_encode_query(&cred),
                 h,
                 port,
                 query(&[
@@ -508,7 +536,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("password", s(&user.uuid)),
+                ("password", s(&cred)),
                 ("tls", tls_json(Some("h3"))),
             ];
             if !obfs.is_empty() {
@@ -522,7 +550,7 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
                 yaml_str(&sni),
                 "false",
             );
@@ -541,8 +569,8 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
             };
             let url = format!(
                 "tuic://{}:{}@{}:{}{}#{}",
-                user.uuid,
-                util::pct_encode_query(&user.uuid),
+                cred,
+                util::pct_encode_query(&cred),
                 h,
                 port,
                 query(&[
@@ -558,8 +586,8 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 ("tag", s(&tag)),
                 ("server", s(&host)),
                 ("server_port", n(port as i64)),
-                ("uuid", s(&user.uuid)),
-                ("password", s(&user.uuid)),
+                ("uuid", s(&cred)),
+                ("password", s(&cred)),
                 ("congestion_control", s(&cc)),
                 ("tls", tls_json(Some("h3"))),
             ]);
@@ -568,8 +596,8 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
                 yaml_str(&remark),
                 yaml_str(&host),
                 port,
-                yaml_str(&user.uuid),
-                yaml_str(&user.uuid),
+                yaml_str(&cred),
+                yaml_str(&cred),
                 yaml_str(&sni),
                 yaml_str(&cc),
                 "false",
@@ -595,17 +623,38 @@ fn build_link(state: &State, user: &User, inbound: &Inbound, cf_host: Option<&st
 }
 
 /// Links with an explicit CF hostname (None = no CF variants).
+/// One variant per enabled member of the user's effective group for
+/// each enabled inbound, plus a CF variant per member for WS inbounds.
 pub fn user_links_cf(state: &State, user: &User, cf_hostname: Option<&str>) -> Vec<Link> {
     let cf = cf_hostname.filter(|h| !h.trim().is_empty());
     let mut links = Vec::new();
     for inbound in state.inbounds.iter().filter(|i| i.enabled) {
-        let link = build_link(state, user, inbound, None);
-        if !link.url.is_empty() {
-            links.push(link);
+        if inbound.is_mtproto() {
+            // No per-user MTProto accounts, no outbound routing: one link.
+            let link = build_link(state, user, inbound, None, None, 1);
+            if !link.url.is_empty() {
+                links.push(link);
+            }
+            continue;
         }
-        if let Some(host) = cf {
-            if inbound.is_ws() {
-                let cf_link = build_link(state, user, inbound, Some(host));
+        let members: Vec<Option<&Outbound>> = match state.effective_group(user, inbound) {
+            Some(group) => state
+                .group_members(group)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            // No group exists at all: legacy single direct variant.
+            None => vec![None],
+        };
+        // Group with no enabled members => no variants (fail-closed).
+        let count = members.len();
+        for outbound in members {
+            let link = build_link(state, user, inbound, None, outbound, count);
+            if !link.url.is_empty() {
+                links.push(link);
+            }
+            if let (Some(host), true) = (cf, inbound.is_ws()) {
+                let cf_link = build_link(state, user, inbound, Some(host), outbound, count);
                 if !cf_link.url.is_empty() {
                     links.push(cf_link);
                 }
@@ -794,7 +843,14 @@ mod tests {
         assert_eq!(links.len(), 2);
         let ws = &links[0];
         assert_eq!(ws.remark, "🔥 Mahdi · WS 🚀 · Direct");
-        assert!(ws.url.starts_with("vless://11111111-2222-4333-8444-555555555555@nl.example.com:8443?"));
+        // Variant credential: derived from user uuid + outbound id,
+        // never the raw user uuid.
+        let direct = st.find_outbound("direct").unwrap();
+        let cred = variant_credential(&user, direct);
+        assert_ne!(cred, user.uuid);
+        assert!(ws.url.starts_with(&format!("vless://{}@nl.example.com:8443?", cred)), "{}", ws.url);
+        assert_eq!(ws.singbox.get_str("uuid"), cred);
+        assert!(ws.clash.contains(&cred), "{}", ws.clash);
         // Exact param order: type&security&host&path&sni&fp&pcs&encryption
         assert!(
             ws.url.contains(
@@ -821,7 +877,10 @@ mod tests {
         let j = J::parse(std::str::from_utf8(&decoded).unwrap()).unwrap();
         assert_eq!(j.get_str("add"), "nl.example.com");
         assert_eq!(j.get_str("port"), "8444");
-        assert_eq!(j.get_str("id"), user.uuid);
+        assert_eq!(
+            j.get_str("id"),
+            variant_credential(&user, st.find_outbound("direct").unwrap())
+        );
         assert_eq!(j.get_str("net"), "ws");
         assert_eq!(j.get_str("tls"), "tls");
         assert_eq!(j.get_str("pinSHA256"), "ddeeff");
@@ -852,6 +911,17 @@ mod tests {
         );
         let singbox = J::parse(&render_cf(&st, &user, "singbox", None)).unwrap();
         assert_eq!(singbox.get_arr("outbounds").len(), 4); // selector + 2 + direct
+        // CF vmess variant carries no pinSHA256 field at all.
+        let cf_vm = links
+            .iter()
+            .find(|l| l.remark.ends_with("· CF") && l.url.starts_with("vmess://"))
+            .unwrap();
+        let decoded = util::b64_decode(cf_vm.url.trim_start_matches("vmess://")).unwrap();
+        let j = J::parse(std::str::from_utf8(&decoded).unwrap()).unwrap();
+        assert!(j.get("pinSHA256").is_none(), "{}", j.stringify());
+        assert!(!cf_vm.clash.contains("\n  fingerprint:"), "{}", cf_vm.clash);
+        assert!(!cf_vm.singbox.stringify().contains("certificate"), "{}", cf_vm.singbox.stringify());
+
         let clash = render_cf(&st, &user, "clash", None);
         assert!(clash.contains("proxy-groups:"));
         assert!(clash.contains("🔥 Mahdi"));
@@ -955,6 +1025,94 @@ mod tests {
         // No CF variant for mtproto.
         let links = user_links_cf(&st, &user, Some("abc.trycloudflare.com"));
         assert_eq!(links.iter().filter(|l| l.url.starts_with("tg://")).count(), 1);
+    }
+
+    #[test]
+    fn one_variant_per_attached_outbound_all_formats() {
+        use crate::model::{Group, Outbound};
+        let (mut st, mut user) = sample();
+        st.settings.remark_template = String::new(); // default naming
+        st.inbounds.retain(|i| i.id == "ws");
+        st.outbounds.push(Outbound {
+            id: "socks1".to_string(),
+            name: "Socks NL".to_string(),
+            kind: "socks".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            ..Outbound::default()
+        });
+        st.outbounds.push(Outbound {
+            id: "off".to_string(),
+            name: "Disabled".to_string(),
+            kind: "socks".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1081,
+            enabled: false,
+            ..Outbound::default()
+        });
+        st.groups.push(Group {
+            id: "user-u1".to_string(),
+            name: "user-u1".to_string(),
+            strategy: "selector".to_string(),
+            members: vec!["direct".into(), "socks1".into(), "off".into()],
+            selected: "direct".into(),
+        });
+        user.outbound_group = "user-u1".to_string();
+        st.users[0].outbound_group = "user-u1".to_string();
+
+        // 2 enabled members x (direct + CF) = 4; disabled member absent.
+        let links = user_links_cf(&st, &user, Some("edge.example.com"));
+        assert_eq!(links.len(), 4, "{:?}", links.iter().map(|l| &l.remark).collect::<Vec<_>>());
+        let remarks: Vec<&str> = links.iter().map(|l| l.remark.as_str()).collect();
+        assert_eq!(
+            remarks,
+            vec![
+                "WS 🚀 · Direct",
+                "WS 🚀 · Direct · CF",
+                "WS 🚀 · Socks NL",
+                "WS 🚀 · Socks NL · CF"
+            ]
+        );
+        // Distinct credentials per outbound; CF twin shares its member's.
+        let cred_of = |l: &Link| {
+            l.url
+                .trim_start_matches("vless://")
+                .split('@')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_ne!(cred_of(&links[0]), cred_of(&links[2]));
+        assert_eq!(cred_of(&links[0]), cred_of(&links[1]));
+        assert_eq!(cred_of(&links[2]), cred_of(&links[3]));
+        assert_ne!(cred_of(&links[0]), user.uuid);
+        // CF variants: no pcs, no allowInsecure, in any format.
+        for l in links.iter().filter(|l| l.remark.ends_with("· CF")) {
+            assert!(!l.url.contains("pcs="), "{}", l.url);
+            assert!(!l.url.contains("allowInsecure"), "{}", l.url);
+            assert!(!l.clash.contains("\n  fingerprint:"), "{}", l.clash);
+            assert!(!l.singbox.stringify().contains("certificate"));
+        }
+        // All render formats carry both variants.
+        let plain = render_cf(&st, &user, "plain", Some("edge.example.com"));
+        assert_eq!(plain.lines().count(), 4);
+        let b64 = render_cf(&st, &user, "base64", Some("edge.example.com"));
+        assert_eq!(String::from_utf8(util::b64_decode(&b64).unwrap()).unwrap(), plain);
+        let sb = J::parse(&render_cf(&st, &user, "singbox", Some("edge.example.com"))).unwrap();
+        let tags: Vec<String> = sb
+            .get_arr("outbounds")
+            .iter()
+            .map(|o| o.get_str("tag").to_string())
+            .collect();
+        assert!(tags.contains(&"in-ws-direct".to_string()), "{:?}", tags);
+        assert!(tags.contains(&"in-ws-socks1-cf".to_string()), "{:?}", tags);
+        let clash = render_cf(&st, &user, "clash", Some("edge.example.com"));
+        assert!(clash.contains("WS 🚀 · Socks NL"), "{}", clash);
+        assert!(clash.contains("WS 🚀 · Direct · CF"), "{}", clash);
+
+        // Group with no enabled members: no variants (fail-closed).
+        st.groups.last_mut().unwrap().members = vec!["off".into()];
+        assert!(user_links_cf(&st, &user, None).is_empty());
     }
 
     #[test]

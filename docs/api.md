@@ -1,4 +1,4 @@
-# Acheron API reference (v0.2.0)
+# Acheron API reference (v0.2.1)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -156,8 +156,19 @@ Kinds: `direct`, `socks`, `http`, `wireguard`, `awg`, `openvpn`, `xray`,
 
 Fields: `name`, `strategy` (`urltest|selector|fallback`), `members`
 (outbound ids), `selected` (selector choice).
-Routing: user group → inbound group → default group/direct.
-Fail-closed: a group with no enabled members routes to a block outbound.
+Routing: user group → inbound group → default group/direct. The sub
+contains one config per enabled member of the effective group, named
+`inbound · outbound`, each with a distinct derived credential;
+sing-box routes each variant's `auth_user` (`<user-id>#<outbound-id>`)
+to exactly that outbound, `route.final` is `block`, and a group with
+no enabled members yields no variant (fail-closed). Attaching
+outbounds directly on a user payload (`outbounds: [ids]`) persists
+them as a dedicated `user-<id>` group; group edit also accepts
+`add_members` / `remove_members` deltas. Inbound/DNS ports must not
+collide with another inbound (any protocol), the panel API port
+(`engine_port`/`ACH_PORT`/`etc/install.env`) or the SSH port
+(`ssh_port`/`ACH_SSH_PORT`/`SSH_CONNECTION`) — create/edit/enable and
+sync reject collisions by name before anything starts.
 sing-box has no true fallback; `fallback` is implemented as urltest with a
 short interval (documented behaviour, not silent).
 
@@ -170,7 +181,7 @@ short interval (documented behaviour, not silent).
 | `sub-settings get\|set` | `host`, `port`, `sni`, `fingerprint`, `flow`, `remark_template`, `format` |
 
 Remark template placeholders: `{user}`, `{outbound}`, `{inbound}`; empty
-template falls back to the inbound name. When cloudflared is running with a
+template names each variant `inbound · outbound`. When cloudflared is running with a
 hostname, WS inbounds gain an extra `· CF` variant link (host:443 via the
 Cloudflare edge). HTTP: `GET /sub/<token>`.
 
@@ -241,7 +252,7 @@ State: `enabled`, `mode` (`quick|token`), `token`, `hostname`,
 ### Helpers
 
 `status` includes helper presence. Downloads are version-pinned
-(sing-box 1.11.15, xray 25.3.6, cloudflared 2025.5.0) from upstream GitHub
+(sing-box 1.11.15, xray 25.3.6, cloudflared 2026.12.2 with pinned SHA-256; an older managed cloudflared is re-downloaded on sync/ensure) from upstream GitHub
 releases via curl. SHA-256 is verified when configured
 (`ACH_SHA256_<NAME>` env or `etc/helper-checksums.conf` with
 `name=<hex>` lines); `ACH_REQUIRE_CHECKSUM=1` refuses unverified downloads.

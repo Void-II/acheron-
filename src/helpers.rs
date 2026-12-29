@@ -30,6 +30,10 @@ pub struct HelperDef {
     /// Path of the binary inside the archive, {version}/{arch} substituted.
     pub inner: &'static str,
     pub source: &'static str,
+    /// Pinned SHA-256 of the raw download per arch ("" = none published
+    /// / not verified by us). Env/config checksum overrides these.
+    pub sha256_amd64: &'static str,
+    pub sha256_arm64: &'static str,
 }
 
 pub const HELPERS: &[HelperDef] = &[
@@ -41,6 +45,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "tar.gz",
         inner: "sing-box-{version}-linux-{arch}/sing-box",
         source: "https://github.com/SagerNet/sing-box",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         name: "xray",
@@ -50,15 +56,22 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "zip",
         inner: "xray",
         source: "https://github.com/XTLS/Xray-core",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         name: "cloudflared",
-        version: "2025.5.0",
+        // Latest stable 2026-12-17 (GitHub releases/latest); 2025.5.0
+        // showed as unsupported in the Cloudflare dashboard.
+        version: "2026.12.2",
         bin: "cloudflared",
         url: "https://github.com/cloudflare/cloudflared/releases/download/{version}/cloudflared-linux-{arch}",
         archive: "raw",
         inner: "",
         source: "https://github.com/cloudflare/cloudflared",
+        // From the 2026.12.2 release notes checksum list.
+        sha256_amd64: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
+        sha256_arm64: "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
     },
     HelperDef {
         // MTProto fake-TLS sidecar. Asset mtg-<ver>-linux-<arch>.tar.gz
@@ -72,6 +85,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "tar.gz",
         inner: "mtg-{version}-linux-{arch}/mtg",
         source: "https://github.com/9seconds/mtg",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         // wireproxy (pufferffish/wireproxy) with AmneziaWG support is the
@@ -85,6 +100,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://github.com/pufferffish/wireproxy (AmneziaWG fork/build)",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         // No official static OpenVPN binary is published. Use a system
@@ -96,6 +113,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://openvpn.net/community-downloads/",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         // Tor Project publishes expert bundles, not a stable single-binary
@@ -107,6 +126,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://www.torproject.org/download/tor/",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         // Psiphon tunnel core binaries are published in
@@ -120,6 +141,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         name: "dnstt-server",
@@ -129,6 +152,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://www.bamsoftware.com/software/dnstt/ (build: go build ./dnstt-server)",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         name: "slipstream-server",
@@ -138,6 +163,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://github.com/EndPositive/slipstream-rust",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
     HelperDef {
         name: "vaydns",
@@ -147,6 +174,8 @@ pub const HELPERS: &[HelperDef] = &[
         archive: "raw",
         inner: "",
         source: "https://github.com/net2share/vaydns (vaydns-server)",
+        sha256_amd64: "",
+        sha256_arm64: "",
     },
 ];
 
@@ -257,16 +286,149 @@ fn download_url(def: &HelperDef) -> Result<String, String> {
         .replace("{arch}", a))
 }
 
-/// Ensure a helper binary exists, downloading the pinned build if needed.
+/// First dotted version in a string as a comparable tuple
+/// ("cloudflared version 2025.5.0 (built ...)" -> (2025,5,0,0)).
+pub fn parse_version_tuple(text: &str) -> Option<(i64, i64, i64, i64)> {
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let parts: Vec<&str> = token.split('.').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+            let mut v = [0i64; 4];
+            for (i, part) in parts.iter().take(4).enumerate() {
+                v[i] = part.parse().unwrap_or(0);
+            }
+            return Some((v[0], v[1], v[2], v[3]));
+        }
+    }
+    None
+}
+
+/// Installed version string of a helper binary, if it answers --version.
+pub fn binary_version(name: &str, path: &Path) -> Option<String> {
+    // Only probe helpers whose version flag is known to exit; an
+    // unknown helper might treat --version as "start serving".
+    if !matches!(name, "cloudflared" | "sing-box" | "xray" | "mtg") {
+        return None;
+    }
+    let args: &[&str] = match name {
+        "sing-box" | "xray" => &["version"],
+        _ => &["--version"],
+    };
+    let out = Command::new(path).args(args).output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tuple = parse_version_tuple(&text)?;
+    Some(format!("{}.{}.{}", tuple.0, tuple.1, tuple.2))
+}
+
+fn append_service_log(key: &str, line: &str) {
+    let dir = util::home_dir().join("logs");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{}.log", key)))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "acheron: {}", line);
+    }
+    eprintln!("acheron: {}", line);
+}
+
+/// Managed cloudflared older than the pin must be re-downloaded: the
+/// dashboard drops support for old builds, and a present-but-ancient
+/// binary otherwise never upgrades. Returns the installed version
+/// when an upgrade is due. A custom ACH_HELPER_URL_CLOUDFLARED is the
+/// admin's own pin and is left alone; a PATH binary is not ours to
+/// replace (only the managed $ACH_HOME/bin copy is upgraded).
+fn cloudflared_upgrade_due(def: &HelperDef, managed: &Path) -> Option<String> {
+    if def.name != "cloudflared" {
+        return None;
+    }
+    if std::env::var("ACH_HELPER_URL_CLOUDFLARED")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let current = binary_version(def.name, managed)?;
+    let cur = parse_version_tuple(&current)?;
+    let pin = parse_version_tuple(def.version)?;
+    if cur < pin {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+/// Ensure a helper binary exists, downloading the pinned build if needed
+/// (and re-downloading a managed cloudflared older than the pin).
 /// Returns the binary path. Errors are explicit (offline, no URL, checksum
-/// mismatch, missing extractor) — never a fake success.
+/// mismatch, missing extractor) — never a fake success. A failed
+/// cloudflared upgrade keeps the working old binary and logs by name.
 pub fn ensure_helper(name: &str) -> Result<PathBuf, String> {
     let def = helper_def(name).ok_or_else(|| format!("unknown helper: {}", name))?;
+    let managed = bin_dir().join(def.bin);
+    if is_executable(&managed) {
+        if let Some(current) = cloudflared_upgrade_due(def, &managed) {
+            append_service_log(
+                "cloudflared",
+                &format!(
+                    "cloudflared {} is older than pinned {}; re-downloading",
+                    current, def.version
+                ),
+            );
+            match download_and_install(def) {
+                Ok(p) => {
+                    append_service_log(
+                        "cloudflared",
+                        &format!("cloudflared upgraded {} -> {}", current, def.version),
+                    );
+                    return Ok(p);
+                }
+                Err(e) => {
+                    append_service_log(
+                        "cloudflared",
+                        &format!(
+                            "cloudflared upgrade {} -> {} failed, keeping {}: {}",
+                            current, def.version, current, e
+                        ),
+                    );
+                    return Ok(managed);
+                }
+            }
+        }
+        return Ok(managed);
+    }
     if let Some(p) = find_helper(name) {
         return Ok(p);
     }
+    download_and_install(def)
+}
+
+fn download_and_install(def: &HelperDef) -> Result<PathBuf, String> {
     let url = download_url(def)?;
-    let want_sha = configured_sha256(def.name);
+    // Configured checksum wins; else the pinned per-arch checksum
+    // (not applied to a custom ACH_HELPER_URL_* download).
+    let custom_url = std::env::var(format!("ACH_HELPER_URL_{}", env_key(def.name)))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let pinned_sha = if custom_url {
+        ""
+    } else if arch().0 == "arm64" {
+        def.sha256_arm64
+    } else {
+        def.sha256_amd64
+    };
+    let want_sha = configured_sha256(def.name).or_else(|| {
+        if pinned_sha.len() == 64 {
+            Some(pinned_sha.to_string())
+        } else {
+            None
+        }
+    });
     if want_sha.is_none() && std::env::var("ACH_REQUIRE_CHECKSUM").as_deref() == Ok("1") {
         return Err(format!(
             "ACH_REQUIRE_CHECKSUM=1 but no checksum configured for {}; set ACH_SHA256_{} \
@@ -446,6 +608,24 @@ pub fn helper_status() -> J {
                 s(found.as_ref().map(|p| p.display().to_string()).unwrap_or_default().as_str()),
             ),
             ("download_url", s(&url)),
+            (
+                "installed_version",
+                s(found
+                    .as_ref()
+                    .and_then(|p| binary_version(def.name, p))
+                    .unwrap_or_default()
+                    .as_str()),
+            ),
+            (
+                "upgrade_available",
+                b(found
+                    .as_ref()
+                    .map(|p| {
+                        p == &bin_dir().join(def.bin)
+                            && cloudflared_upgrade_due(def, p).is_some()
+                    })
+                    .unwrap_or(false)),
+            ),
             ("checksum_configured", b(configured_sha256(def.name).is_some())),
             ("source", s(def.source)),
         ]));
@@ -1228,5 +1408,27 @@ pub fn test_outbound(state: &State, outbound: &Outbound) -> J {
             }
         }
         other => base(false, "", 0, &format!("unknown outbound kind: {}", other), vec![]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloudflared_pin_and_version_compare() {
+        let def = helper_def("cloudflared").unwrap();
+        assert_eq!(def.version, "2026.12.2");
+        assert!(def.url.contains("{version}"));
+        assert_eq!(def.sha256_amd64.len(), 64);
+        assert_eq!(def.sha256_arm64.len(), 64);
+        let old = parse_version_tuple("cloudflared version 2025.5.0 (built 2025-05-01)").unwrap();
+        let pin = parse_version_tuple(def.version).unwrap();
+        assert!(old < pin);
+        assert_eq!(
+            parse_version_tuple("cloudflared version 2026.12.2"),
+            Some((2026, 12, 2, 0))
+        );
+        assert!(parse_version_tuple("no version here").is_none());
     }
 }

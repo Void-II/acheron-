@@ -84,7 +84,18 @@ fn redact(j: &J) -> J {
     }
 }
 
-pub fn user_public(u: &crate::model::User) -> J {
+pub fn user_public(state: &State, u: &crate::model::User) -> J {
+    // Attached outbounds = members of the user's own group (read-back
+    // for the panel's attach UI; sub variants are generated per member).
+    let attached: Vec<String> = state
+        .find_group(&u.outbound_group)
+        .map(|g| {
+            g.members
+                .iter()
+                .filter_map(|m| state.find_outbound(m).map(|o| o.id.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     obj(vec![
         ("id", s(&u.id)),
         ("name", s(&u.name)),
@@ -98,6 +109,7 @@ pub fn user_public(u: &crate::model::User) -> J {
         ("has_sub_token", b(!u.sub_token.is_empty())),
         ("has_uuid", b(!u.uuid.is_empty())),
         ("outbound_group", s(&u.outbound_group)),
+        ("outbounds", arr(attached.iter().map(|m| s(m)).collect())),
         ("created", n(u.created)),
     ])
 }
@@ -204,7 +216,7 @@ pub fn cloudflared_public(state: &State) -> J {
 pub fn state_public(state: &State) -> J {
     obj(vec![
         ("version", n(state.version)),
-        ("users", arr(state.users.iter().map(user_public).collect())),
+        ("users", arr(state.users.iter().map(|u| user_public(state, u)).collect())),
         ("inbounds", arr(state.inbounds.iter().map(|i| inbound_public(state, i)).collect())),
         ("outbounds", arr(state.outbounds.iter().map(outbound_public).collect())),
         ("groups", arr(state.groups.iter().map(group_public).collect())),
@@ -213,6 +225,7 @@ pub fn state_public(state: &State) -> J {
         ("cloudflared", cloudflared_public(state)),
         ("has_api_token", b(!state.api_token.is_empty())),
         ("engine_port", n(state.engine_port as i64)),
+        ("ssh_port", n(state.ssh_port as i64)),
         ("public_host", s(&state.public_host)),
         ("sandbox", b(state.sandbox)),
     ])
