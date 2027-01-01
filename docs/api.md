@@ -1,4 +1,4 @@
-# Acheron API reference (v0.3.0)
+# Acheron API reference (v0.3.2)
 
 For panel integration (e.g. a Vercel panel). Two transports, same commands:
 
@@ -13,8 +13,9 @@ For panel integration (e.g. a Vercel panel). Two transports, same commands:
      CLI; remaining fields are the payload (equivalent to `--json`).
    - `GET /sub/<token>` → subscription body for that user's sub token
      (format from sub-settings; `?format=base64|plain|singbox|clash`),
-     with `Subscription-Userinfo: upload=0; download=<used>;
-     total=<limit>; expire=<expire_at>` and `Profile-Title` headers.
+     with `Subscription-Userinfo: upload=<upload_bytes>;
+     download=<download_bytes>; total=<limit>; expire=<expire_at>`
+     and `Profile-Title` headers.
      Expired/traffic-exhausted users get the same 404 as unknown.
 
 The API token is generated and stored in state on first `serve` and printed
@@ -59,7 +60,7 @@ panels should use `acheron api …` or HTTP.
 | `ports check <port>` | `{free,listening,bindable,owner,reason}` |
 | `ports reassign <inbound> [--port N\|--force]` | move inbound; conflict = `code:"port_conflict"` naming the owner; no port + free current = unchanged |
 | `watchdog [status]` / `watchdog tick` | restart counters/backoff per service; tick = one pass now |
-| `usage [status]` / `usage sync` | per-user usage + poll clash_api/xray counters (see Traffic) |
+| `usage [status]` / `usage sync` | per-user usage; sync polls clash_api now (see Traffic) |
 | `sync` | regenerate + verify sing-box config, returns sync report |
 | `logs [service] [--lines N]` | tail `logs/<service>.log` (default panel-api/singbox) |
 | `services [status]` | singbox, panel-api, cloudflared, wsfront, dns, helpers |
@@ -77,8 +78,10 @@ panels should use `acheron api …` or HTTP.
 `users list|get <id>|add|edit <id>|remove <id>|reset-usage <id>`
 
 Fields: `name`, `uuid` (generated if omitted), `enabled`, `expire_at`
-(alias `expiry_unix`, 0 = never), `traffic_limit_bytes` (0 =
-unlimited), `used_bytes`, `remaining_bytes` (read-only),
+(aliases `expires_at`, `expiry_unix`, 0 = never),
+`traffic_limit_bytes` (alias `limit_bytes`, 0 = unlimited),
+`used_bytes` (= `upload_bytes` + `download_bytes`, all three in
+list/get), `remaining_bytes` (read-only),
 `sub_enabled`, `sub_token` (generated), and the attachment fields
 `outbounds` / `selected_outbound` / `routing_mode` (see Routing below;
 empty `outbounds` = inherit from inbound).
@@ -391,18 +394,36 @@ stay server-side (never ship it to the browser).
   wsfront/xhttpfront, cloudflared (if enabled), mtproto, dns,
   attached helpers. State `run/watchdog.json`, log
   `logs/watchdog.log`, status in `status.watchdog`.
-- Traffic: `usage sync` polls clash_api `/connections` (attributed
-  by metadata user or `route-user-<id>` chain) and Xray stats
-  (`user>>>` counters, reset on read), applying real deltas to
-  `used_bytes`. Verified live: pinned sing-box 1.13.8 clash_api
-  reports no connections and Xray 25.3.6 stats stay zero for XHTTP,
-  so on pinned builds `used_bytes` only moves when set via API —
-  every usage result carries this `limitation`. Enforcement is
-  real regardless: at/over `traffic_limit_bytes` or past
-  `expire_at` the user leaves the generated configs on next sync
-  (watchdog tick re-syncs on active-set change), sub fetch 404s,
-  and `sub fetch`/`sub check` expose `usage` +
-  `subscription_userinfo`.
+- Traffic (0.3.2): real per-user counting via sing-box clash_api
+  `/connections`. The pinned official sing-box 1.13.8 has no
+  `with_v2ray_api` (enabling `experimental.v2ray_api` is fatal),
+  but clash_api tracks exact upload/download per open connection;
+  it has no user field, so Acheron emits one single-`auth_user`
+  route rule per (inbound, user) — base, WS/XHTTP variants,
+  ShadowTLS detour — and attributes by the matched rule echoed in
+  each connection. `serve` polls every `ACH_USAGE_POLL_MS`
+  (default 250; watchdog tick and `usage sync` poll too, lock-
+  serialized), deltas accumulate into persisted
+  `upload_bytes`/`download_bytes`/`used_bytes` in `state.json`
+  (baselines `run/usage-connections.json`; counter resets/core
+  restarts handled). Xray stats are not polled (XHTTP/WS-variant
+  traffic already passes a sing-box route rule; polling both
+  would double-count). Limits: connections that open+close
+  between polls and tail bytes after the last poll are missed
+  (approximate, tightest on long-lived flows); MTProto sidecar
+  traffic is not counted; no counting while `serve` is down.
+  `usage sync` returns `{added_bytes, added_upload_bytes,
+  added_download_bytes, sources:{clash_api:{reachable,
+  connections, attributed_bytes, unattributed_bytes,
+  download_total, upload_total, error}, xray_stats:{...}},
+  users:[{id,name,added_*,used_bytes,upload_bytes,
+  download_bytes,traffic_limit_bytes,limit_bytes,
+  remaining_bytes,expire_at,expires_at,expiry_unix,expired,
+  traffic_exceeded,subscription_userinfo}], limitation}`.
+  Enforcement: at/over `traffic_limit_bytes` or past `expire_at`
+  the user leaves generated configs on next sync (watchdog tick
+  re-syncs on active-set change), sub fetch 404s,
+  `users reset-usage <id>` zeroes all three counters.
 - DNS tunnels need inbound UDP; OpenVPN needs TUN/root in practice; tor and
   psiphon are the RAM-heavy helpers (hence idle sleep).
 
@@ -423,5 +444,5 @@ stay server-side (never ship it to the browser).
 - HTTP API has no TLS (std-only) — tunnel/proxy it.
 - XHTTP packet-up cannot traverse the exact-path Xray front;
   CF XHTTP twins are stream-up and untested through a real tunnel.
-- Per-user byte counting is counter-limited (see Traffic above);
-  limits/expiry enforcement does not depend on it.
+- Per-user byte counting is clash_api poll-based and approximate
+  for short-lived connections (see Traffic above).

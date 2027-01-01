@@ -1,4 +1,4 @@
-# Acheron v0.3.0
+# Acheron v0.3.2
 
 CLI/API-only server panel: sing-box core, no root, no systemd, zero
 dependencies (Rust std only, edition 2021). Built for sandboxes and small
@@ -121,7 +121,7 @@ not — sync never claims verified when it is not.
   a public proxy/VPN for others is banned on typical free sandbox providers
   and risks suspension without notice.
 
-## Honest stubs / limitations (v0.3.0)
+## Honest stubs / limitations (v0.3.2)
 
 - Helper downloads are version-pinned for sing-box (1.13.8), xray (25.3.6)
   and cloudflared (2026.12.2, with pinned per-arch SHA-256 from the
@@ -163,6 +163,11 @@ not — sync never claims verified when it is not.
 - DNS tunnel key generation is implemented for dnstt (`-gen-key`);
   slipstream/vaydns use their server defaults (check their logs/docs for
   client parameters).
+- Traffic counting (0.3.2) polls clash_api `/connections` every 250ms in
+  `serve`, attributing by the single-`auth_user` route rule; short-lived
+  connections between polls undercount and MTProto is not counted
+  (v2ray_api is absent from the pinned sing-box build). See
+  docs/api.md Traffic.
 
 ## Docs
 

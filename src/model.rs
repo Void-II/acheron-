@@ -112,7 +112,11 @@ pub struct User {
     pub enabled: bool,
     pub expiry_unix: i64,        // 0 = never
     pub traffic_limit_bytes: i64, // 0 = unlimited
+    /// Total counted bytes; always upload_bytes + download_bytes
+    /// (kept in sync by add_usage/set_used/reset_usage and on load).
     pub used_bytes: i64,
+    pub upload_bytes: i64,
+    pub download_bytes: i64,
     pub sub_enabled: bool,
     pub sub_token: String,
     /// Attached outbound ids; empty = inherit the inbound's attachment.
@@ -134,6 +138,8 @@ impl Default for User {
             expiry_unix: 0,
             traffic_limit_bytes: 0,
             used_bytes: 0,
+            upload_bytes: 0,
+            download_bytes: 0,
             sub_enabled: true,
             sub_token: String::new(),
             outbounds: Vec::new(),
@@ -157,6 +163,28 @@ impl User {
             0
         }
     }
+    /// Add counted deltas (clash_api upload = client->server,
+    /// download = server->client, matching Subscription-Userinfo).
+    pub fn add_usage(&mut self, upload: i64, download: i64) {
+        self.upload_bytes = self.upload_bytes.saturating_add(upload.max(0));
+        self.download_bytes = self.download_bytes.saturating_add(download.max(0));
+        self.used_bytes = self.upload_bytes.saturating_add(self.download_bytes);
+    }
+    pub fn reset_usage(&mut self) {
+        self.used_bytes = 0;
+        self.upload_bytes = 0;
+        self.download_bytes = 0;
+    }
+    /// Panel sets the total directly: keep the upload split, put
+    /// the rest in download (legacy used_bytes-only semantics).
+    pub fn set_used(&mut self, total: i64) {
+        let total = total.max(0);
+        if total < self.upload_bytes {
+            self.upload_bytes = 0;
+        }
+        self.download_bytes = total - self.upload_bytes;
+        self.used_bytes = total;
+    }
     pub fn traffic_exceeded(&self) -> bool {
         self.traffic_limit_bytes > 0 && self.used_bytes >= self.traffic_limit_bytes
     }
@@ -173,6 +201,8 @@ impl User {
             ("expiry_unix", n(self.expiry_unix)),
             ("traffic_limit_bytes", n(self.traffic_limit_bytes)),
             ("used_bytes", n(self.used_bytes)),
+            ("upload_bytes", n(self.upload_bytes)),
+            ("download_bytes", n(self.download_bytes)),
             ("sub_enabled", b(self.sub_enabled)),
             ("sub_token", s(&self.sub_token)),
             ("outbounds", arr(self.outbounds.iter().map(|o| s(o)).collect())),
@@ -194,7 +224,25 @@ impl User {
                 if v != 0 { v } else { j.get_i64("expire_at") }
             },
             traffic_limit_bytes: j.get_i64("traffic_limit_bytes"),
-            used_bytes: j.get_i64("used_bytes"),
+            // Legacy state has used_bytes only: it becomes download.
+            // With a split present the split is authoritative.
+            used_bytes: {
+                let (up, down) = (j.get_i64("upload_bytes"), j.get_i64("download_bytes"));
+                if j.get("upload_bytes").is_some() || j.get("download_bytes").is_some() {
+                    up.max(0).saturating_add(down.max(0))
+                } else {
+                    j.get_i64("used_bytes").max(0)
+                }
+            },
+            upload_bytes: j.get_i64("upload_bytes").max(0),
+            download_bytes: {
+                let down = j.get_i64("download_bytes");
+                if j.get("upload_bytes").is_some() || j.get("download_bytes").is_some() {
+                    down.max(0)
+                } else {
+                    j.get_i64("used_bytes").max(0)
+                }
+            },
             sub_enabled: j
                 .get("sub_enabled")
                 .map(|v| v.as_bool())

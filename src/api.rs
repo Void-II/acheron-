@@ -241,7 +241,11 @@ fn user_full(u: &User) -> J {
         ("enabled", b(u.enabled)), ("expiry_unix", n(u.expiry_unix)),
         ("expire_at", n(u.expiry_unix)),
         ("traffic_limit_bytes", n(u.traffic_limit_bytes)),
+        ("limit_bytes", n(u.traffic_limit_bytes)),
         ("used_bytes", n(u.used_bytes)),
+        ("upload_bytes", n(u.upload_bytes)),
+        ("download_bytes", n(u.download_bytes)),
+        ("expires_at", n(u.expiry_unix)),
         ("remaining_bytes", n(u.remaining_bytes())),
         ("sub_enabled", b(u.sub_enabled)),
         ("sub_token", s(&u.sub_token)),
@@ -399,7 +403,12 @@ fn apply_user(outbounds: &[Outbound], u: &mut User, p: &J) {
     if let Some(v) = pi64_any(p, &["traffic_limit_bytes", "traffic_limit"]) {
         u.traffic_limit_bytes = v;
     }
-    if let Some(v) = pi64_any(p, &["used_bytes"]) { u.used_bytes = v; }
+    if let Some(v) = pi64_any(p, &["upload_bytes"]) { u.upload_bytes = v.max(0); }
+    if let Some(v) = pi64_any(p, &["download_bytes"]) { u.download_bytes = v.max(0); }
+    if p.get("upload_bytes").is_some() || p.get("download_bytes").is_some() {
+        u.used_bytes = u.upload_bytes.saturating_add(u.download_bytes);
+    }
+    if let Some(v) = pi64_any(p, &["used_bytes"]) { u.set_used(v); }
     if let Some(v) = pbool_any(p, &["sub_enabled"]) { u.sub_enabled = v; }
     if let Some(v) = pstr_any(p, &["sub_token"]) { u.sub_token = v; }
     apply_attachment(outbounds, &mut u.outbounds, &mut u.selected_outbound, &mut u.routing_mode, p);
@@ -1042,7 +1051,7 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
             let mut u = User {
                 id: unique_id(&ids, &pstr(src, "id"), &name),
                 name, uuid: util::uuid4(), enabled: true, expiry_unix: 0,
-                traffic_limit_bytes: 0, used_bytes: 0, sub_enabled: true,
+                traffic_limit_bytes: 0, used_bytes: 0, upload_bytes: 0, download_bytes: 0, sub_enabled: true,
                 sub_token: util::rand_hex(16),
                 outbounds: Vec::new(), selected_outbound: String::new(),
                 routing_mode: "selector".to_string(),
@@ -1071,7 +1080,7 @@ fn cmd_users(sub: &str, p: &J, secrets: bool) -> R {
         }
         "reset-usage" | "reset_usage" => {
             let i = user_idx(&st, &req_key(p, "user")?)?;
-            st.users[i].used_bytes = 0;
+            st.users[i].reset_usage();
             let out = view(&st, &st.users[i]);
             finish(&st, ok(vec![("user", out)]))
         }

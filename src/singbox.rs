@@ -1580,24 +1580,20 @@ pub fn generate(state: &State) -> J {
         } else {
             inbound_tag(&inbound.id)
         };
-        let mut by_tag: Vec<(String, Vec<String>)> = Vec::new();
+        // One rule per (inbound, user), never grouped: clash_api
+        // /connections carries no user field, but its `rule` string
+        // echoes this rule (`auth_user=<name> => route(...)`), which
+        // is how usage counting attributes bytes (usage.rs). A
+        // grouped rule would make every connection ambiguous.
         for user in state.users.iter().filter(|u| u.active()) {
             let routing = state.effective_routing(user, inbound);
             if routing.members.is_empty() {
                 continue;
             }
-            let tag = routing_tag(&routing.owner);
-            if let Some(e) = by_tag.iter_mut().find(|(t, _)| *t == tag) {
-                e.1.push(user.name.clone());
-            } else {
-                by_tag.push((tag, vec![user.name.clone()]));
-            }
-        }
-        for (tag, names) in by_tag {
             rules.push(obj(vec![
                 ("inbound", arr(vec![s(&rule_tag)])),
-                ("auth_user", arr(names.iter().map(|nm| s(nm)).collect())),
-                ("outbound", s(&tag)),
+                ("auth_user", arr(vec![s(&user.name)])),
+                ("outbound", s(&routing_tag(&routing.owner))),
             ]));
         }
     }
@@ -1609,14 +1605,16 @@ pub fn generate(state: &State) -> J {
             } else {
                 variant_tag(&front.inbound_id, &v.outbound_id)
             };
-            rules.push(obj(vec![
-                ("inbound", arr(vec![s(&tag)])),
-                (
-                    "auth_user",
-                    arr(v.allowed_users.iter().map(|nm| s(nm)).collect()),
-                ),
-                ("outbound", s(&outbound_tag(&v.outbound_id))),
-            ]));
+            // Per-user variant rules too (see above): the variant
+            // outbound is shared, so only the rule's auth_user can
+            // attribute a variant connection to its user.
+            for name in &v.allowed_users {
+                rules.push(obj(vec![
+                    ("inbound", arr(vec![s(&tag)])),
+                    ("auth_user", arr(vec![s(name)])),
+                    ("outbound", s(&outbound_tag(&v.outbound_id))),
+                ]));
+            }
         }
     }
     // Fail-closed: unmatched traffic is blocked.

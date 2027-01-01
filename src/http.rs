@@ -64,6 +64,15 @@ pub fn serve(port: i64) -> Result<J, String> {
         std::thread::sleep(Duration::from_secs(crate::watchdog::tick_secs()));
         let _ = crate::watchdog::tick();
     });
+    // Fast usage poll: clash_api only lists OPEN connections, so
+    // the 5s watchdog tick alone misses short flows. Poll every
+    // ACH_USAGE_POLL_MS (default 250); enforcement re-sync stays
+    // on the watchdog tick. Polls are lock-serialized (usage.rs).
+    std::thread::spawn(move || loop {
+        std::thread::sleep(crate::usage::poll_interval());
+        let mut st = state::load();
+        let _ = crate::usage::poll(&mut st);
+    });
     let listener = TcpListener::bind(("0.0.0.0", port as u16))
         .map_err(|e| format!("bind 0.0.0.0:{}: {}", port, e))?;
     println!("acheron api listening on http://0.0.0.0:{}", port);
